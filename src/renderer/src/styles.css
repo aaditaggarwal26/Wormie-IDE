@@ -824,6 +824,7 @@ body[data-resize-orientation="horizontal"], body[data-resize-orientation="horizo
 .launcher-screen { position: relative; display: flex; flex-direction: column; min-height: 100vh; overflow: hidden; background: var(--bg); }
 .launcher-glow { position: absolute; inset: -30% -10% auto; height: 60vh; background: radial-gradient(60% 60% at 50% 0%, #2b34221f, transparent 70%); pointer-events: none; }
 .launcher-header { position: relative; display: flex; align-items: center; justify-content: space-between; padding: 18px 28px; border-bottom: 1px solid var(--line-soft); }
+.launcher-screen[data-platform="darwin"] .launcher-header { padding-left: 82px; }
 .launcher-brand { display: flex; gap: 9px; align-items: center; color: var(--text-bright); font-size: 14px; letter-spacing: .02em; }
 .launcher-account { display: flex; gap: 14px; align-items: center; color: var(--muted); font-size: 12px; }
 .launcher-account button { display: flex; gap: 6px; align-items: center; padding: 6px 11px; border: 1px solid var(--line); border-radius: var(--r-md); color: var(--text); background: var(--surface-raised); transition: background .13s, border-color .13s; }
@@ -848,6 +849,7 @@ body[data-resize-orientation="horizontal"], body[data-resize-orientation="horizo
 /* ---- Classroom portal shell ---- */
 .classroom-portal { display: flex; flex-direction: column; height: 100vh; overflow: hidden; background: var(--bg); }
 .portal-titlebar { display: grid; grid-template-columns: 1fr auto 1fr; align-items: center; height: 46px; padding: 0 16px; border-bottom: 1px solid var(--line); background: var(--surface); }
+.classroom-portal[data-platform="darwin"] .portal-titlebar { padding-left: 82px; }
 .portal-back { display: flex; gap: 6px; align-items: center; justify-self: start; padding: 6px 10px; border: 1px solid var(--line); border-radius: var(--r-md); color: var(--text); background: var(--surface-raised); transition: background .13s, border-color .13s; }
 .portal-back:hover { background: var(--hover); border-color: var(--line-bright); }
 .portal-brand { display: flex; gap: 8px; align-items: center; justify-self: center; color: var(--text-bright); font-size: 13px; }

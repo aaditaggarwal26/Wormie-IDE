@@ -90,6 +90,9 @@ function createWindow(): void {
     backgroundColor: '#090b0d',
     show: false,
     titleBarStyle: process.platform === 'darwin' ? 'hiddenInset' : 'hidden',
+    // macOS draws the traffic lights at a fixed window position, so pin them to a known
+    // spot every screen's header can reserve space around (see the darwin header insets in styles.css).
+    ...(process.platform === 'darwin' ? { trafficLightPosition: { x: 18, y: 15 } } : {}),
     titleBarOverlay:
       process.platform === 'darwin'
         ? undefined

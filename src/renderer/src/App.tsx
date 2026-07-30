@@ -778,10 +778,14 @@ export default function App(): React.JSX.Element {
     if (cloudAuth?.user) classroomListMutation.mutate()
   }, [cloudAuth?.user?.id])
 
-  // Offline sessions never see the launcher/classroom portal, so drop straight into the sandbox
-  // workbench (otherwise the workbench-only effects, gated on sandbox/assignment, never run).
+  // Offline sessions drop straight into the sandbox on first load, but only once — otherwise
+  // returning to the launcher (e.g. the IDE back button) is immediately bounced back into the IDE.
+  const autoEnteredSandbox = useRef(false)
   useEffect(() => {
-    if (cloudAuth?.offline && !cloudAuth.user && applicationMode.kind === 'launcher') openSandbox()
+    if (cloudAuth?.offline && !cloudAuth.user && applicationMode.kind === 'launcher' && !autoEnteredSandbox.current) {
+      autoEnteredSandbox.current = true
+      openSandbox()
+    }
   }, [cloudAuth?.offline, cloudAuth?.user, applicationMode.kind, openSandbox])
 
   useEffect(() => {

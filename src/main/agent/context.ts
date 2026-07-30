@@ -9,6 +9,16 @@ const maxContextFileBytes = 256 * 1024
 const maxManifestEntries = 400
 const maxSelectedFiles = 6
 
+let contextRevision = 0
+
+export function workspaceContextRevision(): number {
+  return contextRevision
+}
+
+export function bumpWorkspaceContextRevision(): void {
+  contextRevision += 1
+}
+
 const sensitiveNames = new Set([
   '.env',
   '.npmrc',
@@ -80,8 +90,8 @@ export async function buildWorkspaceContext(rootPath: string, request: LearningR
   const uniquePaths = [...new Set([...preferredPaths, ...selectedPaths])]
 
   let context = `<workspace-manifest>\n${manifest.join('\n')}\n</workspace-manifest>`
-  for (const filePath of uniquePaths) {
-    const section = await readContextFile(rootPath, filePath)
+  const sections = await Promise.all(uniquePaths.map((filePath) => readContextFile(rootPath, filePath)))
+  for (const section of sections) {
     if (!section || context.length + section.length > maxContextCharacters) continue
     context += section
   }

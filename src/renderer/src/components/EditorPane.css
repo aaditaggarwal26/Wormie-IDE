@@ -1,0 +1,18 @@
+/* Editor tab rows are divs with role="tab" (a real close button lives inside), so
+   they need the interactive affordances buttons got for free. */
+.editor-tab { cursor: pointer; user-select: none; -webkit-user-select: none; }
+.tab-close { flex: 0 0 auto; padding: 0; border: 0; color: inherit; background: transparent; }
+
+.welcome-brand { margin-bottom: 20px; text-align: center; }
+.welcome-brand h1 { margin: 0; color: var(--text-bright); font-family: var(--font-display); font-size: 26px; font-weight: 600; letter-spacing: .01em; }
+.welcome-brand p { margin: 4px 0 0; color: var(--muted); font-size: 12px; }
+
+.welcome-recents { margin-top: 24px; }
+.welcome-recents h2 { margin: 0 0 8px; color: var(--muted); font-size: 10px; font-weight: 700; letter-spacing: .08em; text-transform: uppercase; }
+.welcome-recents ul { display: grid; gap: 4px; }
+.welcome-recent { display: flex; width: 100%; gap: 9px; align-items: center; padding: 7px 10px; border: 1px solid transparent; border-radius: var(--r-md); color: var(--text); background: transparent; font-size: 12px; text-align: left; transition: background .13s, border-color .13s; }
+.welcome-recent:hover { border-color: var(--line-bright); background: var(--hover); }
+.welcome-recent svg { flex: 0 0 auto; color: var(--acid-dim); }
+.welcome-recent-name { flex: 0 0 auto; max-width: 40%; overflow: hidden; font-weight: 600; text-overflow: ellipsis; white-space: nowrap; }
+.welcome-recent-path { flex: 1; overflow: hidden; color: var(--faint); font: 11px var(--font-mono); text-overflow: ellipsis; white-space: nowrap; }
+.welcome-recent-time { flex: 0 0 auto; color: var(--muted); font-size: 11px; }

@@ -77,11 +77,6 @@ export function classifyChange(input: ChangeInput, settings: UnderstandingSettin
   if (deleted > 0) { score += Math.min(20, deleted * 10); triggerReasons.push(`deletes ${deleted} file${deleted === 1 ? '' : 's'}`) }
   if (lines >= 300) { score += 18; triggerReasons.push(`changes ${lines} lines`) }
   if (input.files.length >= 5) { score += 15; triggerReasons.push(`spans ${input.files.length} files`) }
-  if (typeof input.generatedCodeConfidence === 'number' && input.generatedCodeConfidence < 0.6) {
-    score += 15
-    riskFactors.push('low_generated_confidence')
-    triggerReasons.push('has low generated-code confidence')
-  }
   if (/\b(test|spec)\b/i.test(combined) && input.files.some((file) => file.status === 'deleted')) {
     score += 10
     riskFactors.push('test_removal')

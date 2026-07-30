@@ -1,10 +1,23 @@
+import { promises as fs } from 'node:fs'
 import path from 'node:path'
-import { ipcMain, type IpcMainInvokeEvent } from 'electron'
-import { simpleGit } from 'simple-git'
-import { IPC_CHANNELS, type ChangeInput, type GitStatusSnapshot, type StagedChangeAnalysis } from '../shared/contracts'
+import { BrowserWindow, dialog, ipcMain, type IpcMainInvokeEvent } from 'electron'
+import { simpleGit, type SimpleGit } from 'simple-git'
+import {
+  IPC_CHANNELS,
+  type ChangeInput,
+  type GitDiffRequest,
+  type GitFileDiff,
+  type GitPathsRequest,
+  type GitStatusSnapshot,
+  type StagedChangeAnalysis
+} from '../shared/contracts'
+// Function-only import; the module cycle through agent/context.ts is safe (no top-level cross-calls).
+import { bumpWorkspaceContextRevision } from './agent/context'
 import { findGitRepositories } from './gitDiscovery'
 import type { UnderstandingController } from './understanding'
-import { buildStagedChangeInput, validateCommitMessage } from './gitChange'
+import { buildStagedChangeInput, validateCommitMessage, validateRepositoryPaths } from './gitChange'
+
+const maxDiffBytes = 2 * 1024 * 1024
 
 export function registerGitHandlers(
   getWorkspaceRoot: () => string | null,
@@ -31,8 +44,7 @@ export function registerGitHandlers(
     return { root, git: simpleGit({ baseDir: root, maxConcurrentProcesses: 1 }) }
   }
 
-  async function readStagedChange(repositoryRoot: string): Promise<ChangeInput> {
-    const { root, git } = await validatedRepository(repositoryRoot)
+  async function readStagedChange(git: SimpleGit, root: string): Promise<ChangeInput> {
     const [numstat, nameStatus, patchText] = await Promise.all([
       git.raw(['diff', '--cached', '--numstat']),
       git.raw(['diff', '--cached', '--name-status']),
@@ -110,9 +122,105 @@ export function registerGitHandlers(
     await simpleGit().raw(['config', '--global', '--add', 'safe.directory', safePath])
   })
 
+  async function readShownFile(git: SimpleGit, spec: string): Promise<string> {
+    try {
+      return await git.raw(['show', spec])
+    } catch {
+      return ''
+    }
+  }
+
+  ipcMain.handle(IPC_CHANNELS.gitStage, async (event, request: GitPathsRequest): Promise<GitStatusSnapshot> => {
+    assertTrusted(event)
+    const { root, git } = await validatedRepository(request?.repositoryRoot)
+    const paths = validateRepositoryPaths(root, request?.paths)
+    await git.add(paths)
+    return readStatus()
+  })
+
+  ipcMain.handle(IPC_CHANNELS.gitUnstage, async (event, request: GitPathsRequest): Promise<GitStatusSnapshot> => {
+    assertTrusted(event)
+    const { root, git } = await validatedRepository(request?.repositoryRoot)
+    const paths = validateRepositoryPaths(root, request?.paths)
+    try {
+      await git.raw(['reset', '--', ...paths])
+    } catch (error) {
+      const detail = error instanceof Error ? error.message : ''
+      if (!/HEAD/i.test(detail)) throw error
+      await git.raw(['rm', '--cached', '-r', '--', ...paths])
+    }
+    return readStatus()
+  })
+
+  ipcMain.handle(IPC_CHANNELS.gitDiscard, async (event, request: GitPathsRequest): Promise<GitStatusSnapshot> => {
+    assertTrusted(event)
+    const { root, git } = await validatedRepository(request?.repositoryRoot)
+    const paths = validateRepositoryPaths(root, request?.paths)
+
+    const listedPaths = paths.slice(0, 12)
+    const remainder = paths.length - listedPaths.length
+    const confirmationOptions = {
+      type: 'warning' as const,
+      title: 'Discard changes',
+      message: paths.length === 1 ? `Discard changes to "${paths[0]}"?` : `Discard changes to ${paths.length} files?`,
+      detail: `${listedPaths.join('\n')}${remainder > 0 ? `\n…and ${remainder} more` : ''}\n\nThis action cannot be undone.`,
+      buttons: ['Discard', 'Cancel'],
+      defaultId: 1,
+      cancelId: 1,
+      noLink: true
+    }
+    const parentWindow = BrowserWindow.fromWebContents(event.sender) ?? undefined
+    const confirmation = parentWindow
+      ? await dialog.showMessageBox(parentWindow, confirmationOptions)
+      : await dialog.showMessageBox(confirmationOptions)
+    if (confirmation.response !== 0) return readStatus()
+
+    const status = await git.status()
+    const untracked = new Set(
+      status.files.filter((file) => file.index === '?' && file.working_dir === '?').map((file) => file.path)
+    )
+    const trackedPaths = paths.filter((candidate) => !untracked.has(candidate))
+    for (const untrackedPath of paths.filter((candidate) => untracked.has(candidate))) {
+      await fs.rm(path.join(root, untrackedPath), { force: true, recursive: true })
+    }
+    if (trackedPaths.length > 0) await git.raw(['checkout', '--', ...trackedPaths])
+    bumpWorkspaceContextRevision()
+    return readStatus()
+  })
+
+  ipcMain.handle(IPC_CHANNELS.gitDiff, async (event, request: GitDiffRequest): Promise<GitFileDiff> => {
+    assertTrusted(event)
+    const { root, git } = await validatedRepository(request?.repositoryRoot)
+    const [relativePath] = validateRepositoryPaths(root, [request?.path])
+    const staged = Boolean(request?.staged)
+
+    const before = staged
+      ? await readShownFile(git, `HEAD:${relativePath}`)
+      : await readShownFile(git, `:0:${relativePath}`)
+    let after = ''
+    let oversized = before.length > maxDiffBytes
+    if (staged) {
+      after = await readShownFile(git, `:0:${relativePath}`)
+    } else {
+      try {
+        const absolutePath = path.join(root, relativePath)
+        const stats = await fs.stat(absolutePath)
+        if (stats.size > maxDiffBytes) oversized = true
+        else after = await fs.readFile(absolutePath, 'utf8')
+      } catch {
+        after = ''
+      }
+    }
+    if (oversized || after.length > maxDiffBytes || before.includes('\0') || after.includes('\0')) {
+      return { path: relativePath, before: '', after: '', binary: true }
+    }
+    return { path: relativePath, before, after, binary: false }
+  })
+
   ipcMain.handle(IPC_CHANNELS.gitAnalyzeStaged, async (event, repositoryRoot: string, forceNew = false): Promise<StagedChangeAnalysis> => {
     assertTrusted(event)
-    const change = await readStagedChange(repositoryRoot)
+    const { root, git } = await validatedRepository(repositoryRoot)
+    const change = await readStagedChange(git, root)
     try {
       const prepared = await understanding.prepare(change, Boolean(forceNew))
       return { repositoryRoot, stagedFiles: change.files.map((file) => file.path), ...prepared }
@@ -132,10 +240,10 @@ export function registerGitHandlers(
   ipcMain.handle(IPC_CHANNELS.gitCommitStaged, async (event, request: { repositoryRoot: string; message: string }) => {
     assertTrusted(event)
     const message = validateCommitMessage(request?.message)
-    const change = await readStagedChange(request?.repositoryRoot)
+    const { root, git } = await validatedRepository(request?.repositoryRoot)
+    const change = await readStagedChange(git, root)
     const analysis = understanding.analyze(change)
     if (analysis.significance.quizRequired) understanding.gates.assertUnlocked(change.id, change.source, analysis.fingerprint)
-    const { git } = await validatedRepository(request.repositoryRoot)
     const result = await git.commit(message)
     if (!result.commit) throw new Error('Git did not create a commit.')
     return {

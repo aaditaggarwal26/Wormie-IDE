@@ -1,5 +1,6 @@
 export const IPC_CHANNELS = {
   openWorkspace: 'workspace:open',
+  cloneRepository: 'workspace:clone-repository',
   restoreWorkspace: 'workspace:restore',
   refreshWorkspace: 'workspace:refresh',
   readFile: 'workspace:read-file',
@@ -8,7 +9,14 @@ export const IPC_CHANNELS = {
   renameEntry: 'workspace:rename-entry',
   deleteEntry: 'workspace:delete-entry',
   searchWorkspace: 'workspace:search',
+  workspaceReplace: 'workspace:replace',
+  workspaceRecents: 'workspace:recents',
+  workspaceOpenPath: 'workspace:open-path',
   gitStatus: 'git:status',
+  gitStage: 'git:stage',
+  gitUnstage: 'git:unstage',
+  gitDiscard: 'git:discard',
+  gitDiff: 'git:diff',
   gitTrustRepository: 'git:trust-repository',
   terminalStart: 'terminal:start',
   terminalWrite: 'terminal:write',
@@ -28,6 +36,7 @@ export const IPC_CHANNELS = {
   agentGenerateProposal: 'agent:generate-proposal',
   agentApplyProposal: 'agent:apply-proposal',
   agentActivity: 'agent:activity',
+  agentStreamDelta: 'agent:stream-delta',
   agentPrepareProposalQuiz: 'agent:prepare-proposal-quiz',
   agentRejectProposal: 'agent:reject-proposal',
   understandingGetSettings: 'understanding:get-settings',
@@ -55,6 +64,9 @@ export const IPC_CHANNELS = {
   cloudSignUp: 'cloud:sign-up',
   cloudSignIn: 'cloud:sign-in',
   cloudSignOut: 'cloud:sign-out',
+  cloudResetPassword: 'cloud:reset-password',
+  cloudResendConfirmation: 'cloud:resend-confirmation',
+  cloudSetOffline: 'cloud:set-offline',
   cloudListClassrooms: 'cloud:list-classrooms',
   cloudCreateClassroom: 'cloud:create-classroom',
   cloudJoinClassroom: 'cloud:join-classroom',
@@ -83,6 +95,8 @@ export type OpenFile = {
   name: string
   content: string
   language: string
+  /** sha256 of content when read; pass back to writeFile as expectedHash to detect on-disk drift. */
+  hash?: string
 }
 
 export type WorkspaceMutation = {
@@ -97,6 +111,25 @@ export type SearchResult = {
   line: number
   column: number
   preview: string
+}
+
+export type WorkspaceReplaceRequest = {
+  query: string
+  replacement: string
+  caseSensitive?: boolean
+  isRegex?: boolean
+  paths?: string[]
+}
+
+export type WorkspaceReplaceResult = {
+  replacedCount: number
+  fileCount: number
+}
+
+export type RecentWorkspace = {
+  path: string
+  name: string
+  openedAt: string
 }
 
 export type GitFileChange = {
@@ -128,6 +161,24 @@ export type GitStatusSnapshot = {
   workspaceRoot: string
   repositories: GitRepositorySnapshot[]
   problems: GitRepositoryProblem[]
+}
+
+export type GitPathsRequest = {
+  repositoryRoot: string
+  paths: string[]
+}
+
+export type GitDiffRequest = {
+  repositoryRoot: string
+  path: string
+  staged?: boolean
+}
+
+export type GitFileDiff = {
+  path: string
+  before: string
+  after: string
+  binary: boolean
 }
 
 export type TerminalSessionRequest = {
@@ -254,7 +305,6 @@ export type ChangeInput = {
   title: string
   description?: string
   files: ChangeFileInput[]
-  generatedCodeConfidence?: number
 }
 
 export type ChangeSignificanceResult = {
@@ -392,13 +442,45 @@ export type UnderstandingHistoryEntry = {
   bypassReason?: string
 }
 
+export const CONCEPT_AREAS = [
+  { id: 'javascript', name: 'JavaScript' },
+  { id: 'typescript', name: 'TypeScript' },
+  { id: 'react', name: 'React' },
+  { id: 'node', name: 'Node' },
+  { id: 'electron', name: 'Electron' },
+  { id: 'express', name: 'Express' },
+  { id: 'nextjs', name: 'Next.js' },
+  { id: 'sql', name: 'SQL' },
+  { id: 'nosql', name: 'NoSQL' },
+  { id: 'authentication', name: 'Authentication' },
+  { id: 'algorithms', name: 'Algorithms' },
+  { id: 'data-structures', name: 'Data structures' },
+  { id: 'networking', name: 'Networking' },
+  { id: 'concurrency', name: 'Concurrency' },
+  { id: 'testing', name: 'Testing' },
+  { id: 'git', name: 'Git' },
+  { id: 'docker', name: 'Docker' },
+  { id: 'system-design', name: 'System design' },
+  { id: 'electron-apis', name: 'Electron APIs' },
+  { id: 'ipc', name: 'IPC' },
+  { id: 'filesystems', name: 'Filesystems' },
+  { id: 'security', name: 'Security' },
+  { id: 'memory-management', name: 'Memory management' }
+] as const
+
+export type ConceptAreaId = (typeof CONCEPT_AREAS)[number]['id']
+
 export type KnowledgeMastery = {
   conceptId: string
   name: string
+  area: string
   mastery: number
   attempts: number
   correct: number
   updatedAt: string
+  nextReviewAt: string | null
+  reviewIntervalDays: number
+  misconceptions: string[]
   evidenceQuizIds: string[]
 }
 
@@ -624,6 +706,7 @@ export type CloudUser = {
 export type CloudAuthState = {
   user: CloudUser | null
   emailConfirmationRequired?: boolean
+  offline?: boolean
 }
 
 export type CloudAuthCredentials = {
@@ -689,19 +772,35 @@ export type AgentActivityEvent = {
   files?: AgentActivityFile[]
 }
 
+export type AgentStreamDelta = {
+  runId: string
+  operation: string
+  text: string
+  /** True when this delta starts a fresh stream (e.g. a retried attempt) that replaces prior text. */
+  reset?: boolean
+}
+
 export type DesktopApi = {
   platform: string
   openWorkspace: () => Promise<WorkspaceSnapshot | null>
+  cloneRepository: (remoteUrl: string) => Promise<WorkspaceSnapshot | null>
   restoreWorkspace: () => Promise<WorkspaceSnapshot | null>
   refreshWorkspace: () => Promise<WorkspaceSnapshot>
   readFile: (filePath: string) => Promise<OpenFile>
-  writeFile: (filePath: string, content: string) => Promise<void>
+  writeFile: (filePath: string, content: string, expectedHash?: string) => Promise<{ hash: string }>
   createEntry: (parentPath: string, name: string, type: 'file' | 'directory') => Promise<WorkspaceMutation>
   renameEntry: (entryPath: string, name: string) => Promise<WorkspaceMutation>
   deleteEntry: (entryPath: string) => Promise<WorkspaceMutation | null>
   searchWorkspace: (query: string) => Promise<SearchResult[]>
+  replaceInWorkspace: (request: WorkspaceReplaceRequest) => Promise<WorkspaceReplaceResult>
+  getRecentWorkspaces: () => Promise<RecentWorkspace[]>
+  openWorkspacePath: (workspacePath: string) => Promise<WorkspaceSnapshot | null>
   getGitStatus: () => Promise<GitStatusSnapshot>
   trustGitRepository: (repositoryRoot: string) => Promise<void>
+  stageGitFiles: (request: GitPathsRequest) => Promise<GitStatusSnapshot>
+  unstageGitFiles: (request: GitPathsRequest) => Promise<GitStatusSnapshot>
+  discardGitFiles: (request: GitPathsRequest) => Promise<GitStatusSnapshot>
+  getGitDiff: (request: GitDiffRequest) => Promise<GitFileDiff>
   startTerminal: (request: TerminalSessionRequest) => Promise<TerminalSessionInfo>
   writeTerminal: (sessionId: string, data: string) => void
   resizeTerminal: (sessionId: string, columns: number, rows: number) => void
@@ -731,7 +830,8 @@ export type DesktopApi = {
   analyzeStagedChange: (repositoryRoot: string, forceNew?: boolean) => Promise<StagedChangeAnalysis>
   commitStagedChange: (request: CommitStagedRequest) => Promise<CommitStagedResult>
   onAgentActivity: (callback: (event: AgentActivityEvent) => void) => () => void
-  cancelAgent: () => void
+  onAgentStreamDelta: (listener: (delta: AgentStreamDelta) => void) => () => void
+  cancelAgent: (runId?: string) => void
   getAssignment: (workspaceRoot: string) => Promise<AssignmentWorkspaceState>
   saveAssignment: (request: AssignmentSaveRequest) => Promise<AssignmentWorkspaceState>
   revealAssignment: () => Promise<void>
@@ -747,6 +847,9 @@ export type DesktopApi = {
   signUp: (credentials: CloudAuthCredentials) => Promise<CloudAuthState>
   signIn: (credentials: CloudAuthCredentials) => Promise<CloudAuthState>
   signOut: () => Promise<void>
+  resetPassword: (email: string) => Promise<void>
+  resendConfirmation: (email: string) => Promise<void>
+  setCloudOffline: (enabled: boolean) => Promise<CloudAuthState>
   listClassrooms: () => Promise<Classroom[]>
   createClassroom: (request: ClassroomCreateRequest) => Promise<Classroom[]>
   joinClassroom: (invite: string) => Promise<Classroom[]>

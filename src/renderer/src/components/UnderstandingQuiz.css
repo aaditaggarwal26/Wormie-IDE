@@ -1,0 +1,20 @@
+/* UnderstandingQuiz additions: background-preparation state.
+   Base understanding-* layout lives in styles.css; only new UI is styled here. */
+
+.understanding-preparing {
+  display: flex;
+  gap: 8px;
+  align-items: center;
+  padding: 9px 11px;
+  border: 1px dashed var(--accent-border);
+  border-radius: var(--r-md);
+  color: var(--muted);
+  background: var(--accent-inset);
+  font-size: 12px;
+  line-height: 1.5;
+}
+
+.understanding-preparing svg {
+  flex: 0 0 auto;
+  color: var(--acid);
+}

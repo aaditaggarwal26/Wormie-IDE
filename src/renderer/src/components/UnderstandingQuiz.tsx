@@ -8,16 +8,20 @@ import type {
   UnderstandingResult,
   UnderstandingSettings
 } from '@shared/contracts'
-import { isQuestionAnswered, moveQuestionWithShortcut } from './understandingQuizModel'
+import { useWorkbench } from '@/store/workbench'
+import { isAttemptCapError, isQuestionAnswered, moveQuestionWithShortcut } from './understandingQuizModel'
+import './UnderstandingQuiz.css'
 
 type Props = {
   preparation: ChangeUnderstandingPreparation
   onRetry: () => Promise<ChangeUnderstandingPreparation>
   onGateChange?: (gate: UnderstandingGateStatus) => void
   onOpenSource?: (path: string, line?: number) => void
+  /** True while the understanding check is still being generated in the background. */
+  preparing?: boolean
 }
 
-export function UnderstandingQuiz({ preparation, onRetry, onGateChange, onOpenSource }: Props): React.JSX.Element {
+export function UnderstandingQuiz({ preparation, onRetry, onGateChange, onOpenSource, preparing = false }: Props): React.JSX.Element {
   const [gate, setGate] = useState(preparation.gate)
   const [answers, setAnswers] = useState<Record<string, UnderstandingAnswer>>(preparation.gate?.draftAnswers ?? {})
   const [result, setResult] = useState<UnderstandingResult | null>(preparation.gate?.lastResult ?? null)
@@ -26,8 +30,10 @@ export function UnderstandingQuiz({ preparation, onRetry, onGateChange, onOpenSo
   const [error, setError] = useState<string | null>(preparation.generationError ?? null)
   const [settings, setSettings] = useState<UnderstandingSettings | null>(null)
   const [bypassReason, setBypassReason] = useState('')
+  const bumpKnowledgeVersion = useWorkbench((state) => state.bumpKnowledgeVersion)
   const quiz = gate?.quiz
   const question = quiz?.questions[current]
+  const attemptsExhausted = Boolean(error && isAttemptCapError(error))
 
   useEffect(() => {
     setGate(preparation.gate)
@@ -35,7 +41,7 @@ export function UnderstandingQuiz({ preparation, onRetry, onGateChange, onOpenSo
     setResult(preparation.gate?.lastResult ?? null)
     setError(preparation.generationError ?? null)
     setCurrent(0)
-  }, [preparation.changeId, preparation.fingerprint, preparation.gate?.quiz?.id])
+  }, [preparation.changeId, preparation.fingerprint, preparation.gate?.quiz?.id, preparation.generationError])
 
   useEffect(() => { void window.desktop.getUnderstandingSettings().then(setSettings) }, [])
 
@@ -69,6 +75,7 @@ export function UnderstandingQuiz({ preparation, onRetry, onGateChange, onOpenSo
       const nextGate = await window.desktop.getUnderstandingGate(preparation.changeId, preparation.fingerprint)
       setResult(nextResult)
       if (nextGate) { setGate(nextGate); onGateChange?.(nextGate) }
+      bumpKnowledgeVersion()
     } catch (cause) {
       setError(cause instanceof Error ? cause.message : 'Could not grade this understanding check.')
     } finally { setBusy(false) }
@@ -90,6 +97,7 @@ export function UnderstandingQuiz({ preparation, onRetry, onGateChange, onOpenSo
     try {
       const next = await window.desktop.bypassUnderstanding(quiz.id, bypassReason)
       setGate(next); onGateChange?.(next)
+      bumpKnowledgeVersion()
     } catch (cause) { setError(cause instanceof Error ? cause.message : 'Could not record the bypass.') }
     finally { setBusy(false) }
   }
@@ -105,7 +113,7 @@ export function UnderstandingQuiz({ preparation, onRetry, onGateChange, onOpenSo
           <span className="significance-badge" data-level={preparation.significance.level}>{preparation.significance.level}</span>
           <b><LockKeyhole size={12} /> Understanding required</b>
         </div>
-        <p>{quiz?.summary ?? 'This change is locked until a grounded understanding check can be generated.'}</p>
+        <p>{quiz?.summary ?? (preparing ? 'This change is locked while Wormie writes an understanding check grounded in the exact diff.' : 'This change is locked until a grounded understanding check can be generated.')}</p>
         <dl>
           <div><dt>Files</dt><dd>{preparation.significance.changedFiles.length}</dd></div>
           <div><dt>Impact</dt><dd>{preparation.significance.score}/100</dd></div>
@@ -118,7 +126,14 @@ export function UnderstandingQuiz({ preparation, onRetry, onGateChange, onOpenSo
         {quiz && <div className="change-flow"><b>New flow</b><p>{quiz.flowSummary}</p></div>}
       </div>
 
-      {!quiz && (
+      {!quiz && preparing && (
+        <div aria-live="polite" className="understanding-preparing" role="status">
+          <LoaderCircle className="spin" size={13} />
+          <span>Preparing your understanding check… You can keep reviewing the proposed files while it generates.</span>
+        </div>
+      )}
+
+      {!quiz && !preparing && (
         <button className="understanding-action" disabled={busy} onClick={retry} type="button">
           {busy ? <LoaderCircle className="spin" size={13} /> : <RefreshCw size={13} />} Generate understanding check
         </button>
@@ -148,7 +163,7 @@ export function UnderstandingQuiz({ preparation, onRetry, onGateChange, onOpenSo
 
       {result && !result.passed && (
         <div className="understanding-result" data-passed="false">
-          <AlertTriangle size={15} /><div><b>{result.score}% · Review needed</b><p>{result.remediation ?? 'Review the feedback and try once more.'}</p></div>
+          <AlertTriangle size={15} /><div><b>{result.score}% · Attempt {result.attempt} of 3</b><p>{result.remediation ?? (result.attempt >= 3 ? 'All three attempts are used. Generate fresh questions to try again.' : 'Review the feedback and try once more.')}</p></div>
           {result.feedback.filter((item) => !item.correct).map((item) => <p key={item.questionId}>{item.explanation}</p>)}
           {gate?.state === 'remediation' && <button disabled={busy} onClick={retry} type="button"><RefreshCw size={12} /> Generate fresh questions</button>}
         </div>
@@ -163,7 +178,12 @@ export function UnderstandingQuiz({ preparation, onRetry, onGateChange, onOpenSo
       {settings?.developerBypass && quiz && !gate?.unlocked && (
         <details className="bypass-panel"><summary>Developer bypass</summary><textarea aria-label="Bypass reason" maxLength={500} onChange={(event) => setBypassReason(event.target.value)} placeholder="Document why this change may proceed…" value={bypassReason} /><button disabled={busy || (settings.bypassRequiresReason && bypassReason.trim().length < 8)} onClick={bypass} type="button">Record bypass</button></details>
       )}
-      {error && <p className="understanding-error"><AlertTriangle size={11} />{error}</p>}
+      {error && <p className="understanding-error" role="alert"><AlertTriangle size={11} />{error}</p>}
+      {attemptsExhausted && !gate?.unlocked && (
+        <button className="understanding-action" disabled={busy} onClick={retry} type="button">
+          {busy ? <LoaderCircle className="spin" size={13} /> : <RefreshCw size={13} />} Generate a fresh understanding check
+        </button>
+      )}
     </section>
   )
 }

@@ -23,7 +23,9 @@ import { AgentActivity } from '@/components/AgentActivity'
 import {
   initialAgentActivityState,
   isRenderableAgentActivity,
+  isRenderableStreamDelta,
   reduceAgentActivity,
+  reduceStreamDelta,
   type AgentActivityViewState
 } from '@/components/agentActivityModel'
 import type { CodeProposal, LearningSession, QuizResult } from '@shared/contracts'
@@ -44,6 +46,8 @@ export function TutorPane(): React.JSX.Element {
   const [activityOpen, setActivityOpen] = useState(false)
   const [activityState, setActivityState] = useState<AgentActivityViewState | null>(null)
   const activeRunId = useRef<string | null>(null)
+  const streamOperation = useRef<string | null>(null)
+  const gateFetchProposalId = useRef<string | null>(null)
   const workspace = useWorkbench((state) => state.workspace)
   const documents = useWorkbench((state) => state.documents)
   const activePath = useWorkbench((state) => state.activePath)
@@ -55,6 +59,7 @@ export function TutorPane(): React.JSX.Element {
   const openProposalFile = useWorkbench((state) => state.openProposalFile)
   const discardProposalReview = useWorkbench((state) => state.discardProposalReview)
   const completeProposalReview = useWorkbench((state) => state.completeProposalReview)
+  const bumpKnowledgeVersion = useWorkbench((state) => state.bumpKnowledgeVersion)
   const dirtyDocuments = useMemo(
     () => documents.filter((document) => document.content !== document.savedContent),
     [documents]
@@ -64,6 +69,15 @@ export function TutorPane(): React.JSX.Element {
     if (!isRenderableAgentActivity(event) || event.runId !== activeRunId.current) return
     setActivityState((current) => reduceAgentActivity(current ?? initialAgentActivityState(event.runId), event))
     if (event.state === 'failed' || event.state === 'stopped') setActivityOpen(true)
+  }), [])
+
+  useEffect(() => window.desktop.onAgentStreamDelta((delta) => {
+    if (!isRenderableStreamDelta(delta) || delta.runId !== activeRunId.current) return
+    setActivityState((current) => (current ? reduceStreamDelta(current, delta) : current))
+    if (streamOperation.current !== delta.operation) {
+      streamOperation.current = delta.operation
+      setActivityOpen(true)
+    }
   }), [])
 
   const reportError = (cause: unknown) => {
@@ -98,6 +112,7 @@ export function TutorPane(): React.JSX.Element {
     onSuccess: (result) => {
       setQuizResult(result)
       setQuizAttempts((attempts) => attempts + 1)
+      bumpKnowledgeVersion()
     },
     onError: reportError
   })
@@ -139,6 +154,34 @@ export function TutorPane(): React.JSX.Element {
 
   const busy = learningMutation.isPending || quizMutation.isPending || proposalMutation.isPending || applyMutation.isPending
   const proposalUnlocked = !proposal?.understanding?.significance.quizRequired || proposal.understanding.gate?.unlocked === true
+  const quizPhase = activityState?.phases.find((event) => event.phase === 'quiz')
+  const gatePreparing = Boolean(
+    proposal?.understanding?.significance.quizRequired && !proposal.understanding.gate && quizPhase?.state === 'active'
+  )
+
+  useEffect(() => {
+    const pending = proposal
+    if (!pending?.understanding?.significance.quizRequired || pending.understanding.gate || pending.understanding.generationError) return
+    if (quizPhase?.state === 'failed') {
+      const detail = quizPhase.detail
+      if (detail && !pending.understanding.generationError) {
+        setProposal((current) => current?.id === pending.id && current.understanding
+          ? { ...current, understanding: { ...current.understanding, generationError: detail } }
+          : current)
+      }
+      return
+    }
+    if (quizPhase?.state !== 'completed' || gateFetchProposalId.current === pending.id) return
+    gateFetchProposalId.current = pending.id
+    void window.desktop.prepareProposalQuiz(pending.id)
+      .then((prepared) => setProposal((current) => current?.id === pending.id ? { ...current, understanding: prepared } : current))
+      .catch((cause) => setProposal((current) => current?.id === pending.id && current.understanding
+        ? { ...current, understanding: { ...current.understanding, generationError: errorMessage(cause) } }
+        : current))
+      .finally(() => {
+        if (gateFetchProposalId.current === pending.id) gateFetchProposalId.current = null
+      })
+  }, [proposal, quizPhase?.state, quizPhase?.detail])
   const reviewProgress = proposalReview ? proposalReviewProgress(proposalReview.files) : null
   const reviewHasDirtyConflict = proposalReview?.files.some((file) => {
     const document = documents.find((candidate) => candidate.path === file.absolutePath)
@@ -157,6 +200,7 @@ export function TutorPane(): React.JSX.Element {
     if (!workspace || !intent || dirtyDocuments.length > 0 || busy) return
     const runId = crypto.randomUUID()
     activeRunId.current = runId
+    streamOperation.current = null
     setActivityState(initialAgentActivityState(runId))
     setActivityOpen(true)
     setRequest('')
@@ -174,7 +218,7 @@ export function TutorPane(): React.JSX.Element {
   }
 
   const reset = () => {
-    if (busy) window.desktop.cancelAgent()
+    if (busy) window.desktop.cancelAgent(activeRunId.current ?? undefined)
     if (proposal) void window.desktop.rejectProposal(proposal.id).catch((cause) => addOutput(`Could not record proposal rejection: ${errorMessage(cause)}`))
     discardProposalReview()
     setSession(null)
@@ -185,6 +229,8 @@ export function TutorPane(): React.JSX.Element {
     setError(null)
     setActivityState(null)
     activeRunId.current = null
+    streamOperation.current = null
+    gateFetchProposalId.current = null
     setActivityOpen(false)
   }
 
@@ -235,6 +281,11 @@ export function TutorPane(): React.JSX.Element {
             <div className="gate-card">
               <div className="gate-icon"><BrainCircuit size={20} /></div>
               <h3>Ask Wormie Agent for help</h3>
+              <p className="gate-copy">
+                Code generation stays locked until you understand the change you are asking for.
+                Describe what you want to build, work through the short lesson and learning check,
+                and Wormie unlocks a reviewable code proposal.
+              </p>
             </div>
             <div className="agent-composer">
               <textarea
@@ -375,6 +426,7 @@ export function TutorPane(): React.JSX.Element {
             {reviewHasDirtyConflict && <p className="agent-warning proposal-warning"><AlertTriangle size={11} /> This proposal conflicts with unsaved edits. Discard it, save your work, then generate a fresh proposal.</p>}
             {proposal.understanding && <UnderstandingQuiz
               preparation={proposal.understanding}
+              preparing={gatePreparing}
               onGateChange={(gate) => setProposal((current) => current?.understanding ? { ...current, understanding: { ...current.understanding, gate, generationError: undefined } } : current)}
               onOpenSource={(relativePath, line) => {
                 if (!workspace) return
@@ -414,9 +466,11 @@ export function TutorPane(): React.JSX.Element {
 
       <div className="unlock-bar" data-unlocked={Boolean(quizResult?.passed)}>
         {busy ? <Square size={12} /> : quizResult?.passed ? <UnlockKeyhole size={14} /> : <LockKeyhole size={14} />}
-        <button onClick={() => busy && window.desktop.cancelAgent()} type="button">
-          {busy ? 'Stop AI request' : quizResult?.passed ? 'Generation unlocked' : 'Generation locked'}
-        </button>
+        {busy ? (
+          <button onClick={() => window.desktop.cancelAgent(activeRunId.current ?? undefined)} type="button">Stop AI request</button>
+        ) : (
+          <span>{quizResult?.passed ? 'Generation unlocked' : 'Generation locked'}</span>
+        )}
       </div>
     </aside>
   )

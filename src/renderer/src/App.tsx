@@ -1,20 +1,21 @@
 import { useCallback, useEffect, useMemo, useRef, useState, type CSSProperties } from 'react'
 import { useMutation } from '@tanstack/react-query'
-import { AnimatePresence, motion } from 'framer-motion'
-import { BookOpenText, Command, FolderOpen, Gauge, GraduationCap, Search, Settings2 } from 'lucide-react'
+import { AnimatePresence } from 'framer-motion'
+import { BookOpenText, CloudOff, GraduationCap, Search, Settings2 } from 'lucide-react'
 import { ActivityRail } from '@/components/ActivityRail'
 import { AuthScreen } from '@/components/AuthScreen'
 import { AssignmentPanel } from '@/components/AssignmentPanel'
 import { AssignmentStudio } from '@/components/AssignmentStudio'
 import { BottomPanel } from '@/components/BottomPanel'
 import { ClassroomPanel } from '@/components/ClassroomPanel'
+import { CommandPalette, type PaletteCommand } from '@/components/CommandPalette'
 import { EditorPane } from '@/components/EditorPane'
 import { Explorer } from '@/components/Explorer'
+import { KnowledgePanel } from '@/components/KnowledgePanel'
 import { PanelResizeHandle } from '@/components/PanelResizeHandle'
 import { SearchPanel } from '@/components/SearchPanel'
 import { SourceControlPanel } from '@/components/SourceControlPanel'
 import { TutorPane } from '@/components/TutorPane'
-import { QuizHistory } from '@/components/QuizHistory'
 import { UnderstandingSettings } from '@/components/UnderstandingSettings'
 import { useWorkbench } from '@/store/workbench'
 import type {
@@ -31,8 +32,10 @@ import type {
   CloudAuthCredentials,
   CloudAuthState,
   CodexAccountStatus,
-  FileTreeNode
+  FileTreeNode,
+  RecentWorkspace
 } from '@shared/contracts'
+import './App.css'
 
 function errorMessage(error: unknown): string {
   const message = error instanceof Error ? error.message : 'An unexpected error occurred.'
@@ -55,6 +58,12 @@ function findSuggestedFile(entries: FileTreeNode[]): FileTreeNode | null {
   return preferredNames
     .map((name) => textFiles.find((file) => file.name.toLowerCase() === name))
     .find((file) => file !== undefined) ?? textFiles[0] ?? null
+}
+
+const LANGUAGE_LABELS: Record<string, string> = {
+  css: 'CSS', go: 'Go', html: 'HTML', java: 'Java', javascript: 'JavaScript', json: 'JSON',
+  markdown: 'Markdown', plaintext: 'Plain text', python: 'Python', rust: 'Rust', scss: 'SCSS',
+  sql: 'SQL', toml: 'TOML', typescript: 'TypeScript', yaml: 'YAML'
 }
 
 type PanelLayout = {
@@ -117,6 +126,7 @@ export default function App(): React.JSX.Element {
   const [classrooms, setClassrooms] = useState<Classroom[]>([])
   const [classroomActionVersion, setClassroomActionVersion] = useState(0)
   const [pendingClassroomInvite, setPendingClassroomInvite] = useState<string | null>(null)
+  const [recents, setRecents] = useState<RecentWorkspace[]>([])
   const [panelLayout, setPanelLayout] = useState<PanelLayout>(loadPanelLayout)
   const restored = useRef(false)
   const assignmentLoadSequence = useRef(0)
@@ -150,7 +160,7 @@ export default function App(): React.JSX.Element {
   }, [panelLayout])
 
   useEffect(() => {
-    if (!cloudAuthLoaded || !cloudAuth?.user) return
+    if (!cloudAuthLoaded || (!cloudAuth?.user && !cloudAuth?.offline)) return
     const workbench = workbenchRef.current
     const centerStack = centerStackRef.current
     if (!workbench || !centerStack) return
@@ -186,7 +196,7 @@ export default function App(): React.JSX.Element {
     observer.observe(workbench)
     observer.observe(centerStack)
     return () => observer.disconnect()
-  }, [cloudAuth?.user?.id, cloudAuthLoaded])
+  }, [cloudAuth?.user?.id, cloudAuth?.offline, cloudAuthLoaded])
 
   const resizeLeftPanel = useCallback((delta: number) => {
     setPanelLayout((current) => {
@@ -244,6 +254,22 @@ export default function App(): React.JSX.Element {
       if (result) setWorkspace(result)
     },
     onError: (error) => addOutput(`Could not open workspace: ${errorMessage(error)}`)
+  })
+
+  const openRecentMutation = useMutation({
+    mutationFn: window.desktop.openWorkspacePath,
+    onSuccess: (result) => {
+      if (result) setWorkspace(result)
+    },
+    onError: (error) => addOutput(`Could not open recent workspace: ${errorMessage(error)}`)
+  })
+
+  const cloneRepositoryMutation = useMutation({
+    mutationFn: window.desktop.cloneRepository,
+    onSuccess: (result) => {
+      if (result) setWorkspace(result)
+    },
+    onError: (error) => addOutput(`Could not clone repository: ${errorMessage(error)}`)
   })
 
   const fileMutation = useMutation({
@@ -331,13 +357,13 @@ export default function App(): React.JSX.Element {
       if (state.proposalReview?.files.some((file) => file.absolutePath === activeDocument.path)) {
         throw new Error('Keep or undo every AI change block before saving this file.')
       }
-      await window.desktop.writeFile(activeDocument.path, activeDocument.content)
-      return activeDocument.path
+      const { hash } = await window.desktop.writeFile(activeDocument.path, activeDocument.content, activeDocument.hash)
+      return { path: activeDocument.path, hash }
     },
-    onSuccess: (filePath) => {
-      if (!filePath) return
-      markSaved(filePath)
-      if (filePath === assignmentState?.manifestPath && workspace) void loadAssignment(workspace.rootPath)
+    onSuccess: (saved) => {
+      if (!saved) return
+      markSaved(saved.path, saved.hash)
+      if (saved.path === assignmentState?.manifestPath && workspace) void loadAssignment(workspace.rootPath)
     },
     onError: (error) => addOutput(`Could not save file: ${errorMessage(error)}`)
   })
@@ -448,10 +474,12 @@ export default function App(): React.JSX.Element {
 
   const joinClassroomMutation = useMutation({
     mutationFn: window.desktop.joinClassroom,
+    onMutate: () => setCloudError(null),
     onSuccess: (result) => {
       setClassrooms(result)
       setClassroomActionVersion((version) => version + 1)
       setCloudError(null)
+      setActivity('classrooms')
     },
     onError: (error) => setCloudError(errorMessage(error))
   })
@@ -557,12 +585,16 @@ export default function App(): React.JSX.Element {
   }, [])
 
   useEffect(() => {
-    if (!cloudAuth?.user || !pendingClassroomInvite || joinClassroomMutation.isPending) return
-    const inviteLink = pendingClassroomInvite
-    setPendingClassroomInvite(null)
-    setActivity('classrooms')
-    joinClassroomMutation.mutate(inviteLink)
-  }, [cloudAuth?.user?.id, pendingClassroomInvite, joinClassroomMutation.isPending, setActivity])
+    let active = true
+    void window.desktop.getRecentWorkspaces()
+      .then((result) => {
+        if (active) setRecents(result)
+      })
+      .catch(() => {
+        // Recents are a convenience; the welcome screen and palette simply omit them.
+      })
+    return () => { active = false }
+  }, [workspace?.rootPath])
 
   useEffect(() => {
     if (cloudAuth?.user) classroomListMutation.mutate()
@@ -607,13 +639,15 @@ export default function App(): React.JSX.Element {
     return () => window.removeEventListener('focus', refreshOnFocus)
   }, [assignmentStudioOpen, loadAssignment])
 
+  const inviteDialogOpen = Boolean(cloudAuth?.user && pendingClassroomInvite)
+
   useEffect(() => {
     const handleShortcut = (event: KeyboardEvent) => {
-      if (assignmentStudioOpen) return
+      if (assignmentStudioOpen || inviteDialogOpen) return
       const modifier = window.desktop.platform === 'darwin' ? event.metaKey : event.ctrlKey
       if (!modifier) return
 
-      if (event.key.toLowerCase() === 'k') {
+      if (event.key.toLowerCase() === 'k' || event.key.toLowerCase() === 'p') {
         event.preventDefault()
         setCommandPaletteOpen((value) => !value)
       }
@@ -637,7 +671,7 @@ export default function App(): React.JSX.Element {
 
     window.addEventListener('keydown', handleShortcut)
     return () => window.removeEventListener('keydown', handleShortcut)
-  }, [assignmentStudioOpen, saveMutation, setActivity, setBottomView, workspaceMutation])
+  }, [assignmentStudioOpen, inviteDialogOpen, saveMutation, setActivity, setBottomView, workspaceMutation])
 
   const explorerBusy =
     workspaceMutation.isPending ||
@@ -667,19 +701,95 @@ export default function App(): React.JSX.Element {
     openClassroomAssignmentMutation.isPending ||
     signOutMutation.isPending
 
-  if (!cloudAuthLoaded || !cloudAuth?.user) {
+  if (!cloudAuthLoaded || (!cloudAuth?.user && !cloudAuth?.offline)) {
     return <AuthScreen
       busy={authMutation.isPending}
       confirmationRequired={Boolean(cloudAuth?.emailConfirmationRequired)}
       error={cloudError}
       loading={!cloudAuthLoaded}
+      onContinueOffline={() => {
+        void window.desktop.setCloudOffline(true)
+          .then((result) => {
+            setCloudAuth(result)
+            setCloudError(null)
+          })
+          .catch((error) => setCloudError(errorMessage(error)))
+      }}
       onSubmit={(mode, credentials) => authMutation.mutate({ mode, credentials })}
     />
   }
 
+  const leaveOfflineMode = () => {
+    void window.desktop.setCloudOffline(false)
+      .then((result) => {
+        setCloudAuth(result)
+        setCloudError(null)
+      })
+      .catch((error) => setCloudError(errorMessage(error)))
+  }
+
+  const modKey = window.desktop.platform === 'darwin' ? 'Cmd' : 'Ctrl'
+  const activeDocument = documents.find((document) => document.path === activePath) ?? null
+  const dirtyCount = documents.filter((document) => document.content !== document.savedContent).length
+
+  const paletteCommands: PaletteCommand[] = [
+    { id: 'open-folder', label: 'Open folder…', hint: `${modKey} O`, run: () => workspaceMutation.mutate() },
+    ...recents
+      .filter((recent) => recent.path !== workspace?.rootPath)
+      .map((recent) => ({
+        // Encoded so the id stays a valid HTML id / aria-activedescendant target
+        // even when the workspace path contains spaces.
+        id: `recent-${encodeURIComponent(recent.path)}`,
+        label: `Open recent: ${recent.name}`,
+        detail: recent.path,
+        run: () => openRecentMutation.mutate(recent.path)
+      })),
+    {
+      id: 'save-file',
+      label: 'Save active file',
+      hint: `${modKey} S`,
+      disabledReason: activePath ? null : 'No file is open',
+      run: () => saveMutation.mutate()
+    },
+    {
+      id: 'search-project',
+      label: 'Search project',
+      hint: `${modKey} Shift F`,
+      disabledReason: workspace ? null : 'Open a folder first',
+      run: () => setActivity('search')
+    },
+    {
+      id: 'focus-terminal',
+      label: 'Focus terminal',
+      hint: `${modKey} \``,
+      disabledReason: workspace ? null : 'Open a folder first',
+      run: () => setBottomView('terminal')
+    },
+    { id: 'view-problems', label: 'Show problems panel', run: () => setBottomView('problems') },
+    { id: 'view-output', label: 'Show output panel', run: () => setBottomView('output') },
+    { id: 'view-quiz', label: 'Show quiz panel', run: () => setBottomView('quiz') },
+    { id: 'go-explorer', label: 'Go to Explorer', run: () => setActivity('explorer') },
+    { id: 'go-search', label: 'Go to Search', run: () => setActivity('search') },
+    { id: 'go-source-control', label: 'Go to Source Control', run: () => setActivity('sourceControl') },
+    { id: 'go-classrooms', label: 'Go to Classrooms', run: () => setActivity('classrooms') },
+    { id: 'go-assignments', label: 'Go to Assignments', run: () => setActivity('assignments') },
+    { id: 'go-knowledge', label: 'Go to Knowledge', run: () => setActivity('learning') },
+    { id: 'go-settings', label: 'Go to Settings', run: () => setActivity('settings') },
+    {
+      id: 'edit-assignment',
+      label: assignmentState?.manifest ? 'Edit assignment' : 'Create assignment',
+      disabledReason: workspace ? null : 'Open a folder first',
+      run: () => {
+        setActivity('assignments')
+        openAssignmentStudio(false)
+      }
+    },
+    { id: 'import-assignment', label: 'Import assignment package', run: () => importAssignmentMutation.mutate() }
+  ]
+
   return (
     <div className="app-shell" data-platform={window.desktop.platform}>
-      <header className="titlebar" inert={assignmentStudioOpen ? true : undefined}>
+      <header className="titlebar" inert={assignmentStudioOpen || inviteDialogOpen ? true : undefined}>
         <div className="titlebar-brand"><span>Wormie</span></div>
         <button className="command-trigger" onClick={() => setCommandPaletteOpen(true)} type="button">
           <Search size={13} />
@@ -691,7 +801,7 @@ export default function App(): React.JSX.Element {
 
       <div
         className="workbench"
-        inert={assignmentStudioOpen ? true : undefined}
+        inert={assignmentStudioOpen || inviteDialogOpen ? true : undefined}
         ref={workbenchRef}
         style={{
           '--left-panel-width': `${panelLayout.left}px`,
@@ -732,7 +842,8 @@ export default function App(): React.JSX.Element {
             workspace={workspace}
           />
         )}
-        {activity === 'classrooms' && (
+        {activity === 'classrooms' && !cloudAuth.user && <OfflineClassroomsSidebar error={cloudError} onSignIn={leaveOfflineMode} />}
+        {activity === 'classrooms' && cloudAuth.user && (
           <ClassroomPanel
             actionVersion={classroomActionVersion}
             assignment={assignmentState}
@@ -848,11 +959,21 @@ export default function App(): React.JSX.Element {
           style={{ '--bottom-panel-height': `${panelLayout.bottom}px` } as CSSProperties}
         >
           <EditorPane
+            classroomError={joinClassroomMutation.error ? errorMessage(joinClassroomMutation.error) : null}
+            cloneError={cloneRepositoryMutation.error ? errorMessage(cloneRepositoryMutation.error) : null}
+            cloning={cloneRepositoryMutation.isPending}
             hasWorkspace={Boolean(workspace)}
+            importingAssignment={importAssignmentMutation.isPending}
+            joiningClassroom={joinClassroomMutation.isPending}
+            onCloneRepository={(remoteUrl) => cloneRepositoryMutation.mutate(remoteUrl)}
+            onImportAssignment={() => importAssignmentMutation.mutate()}
+            onJoinClassroom={(invite) => joinClassroomMutation.mutate(invite)}
+            onOpenRecent={(path) => openRecentMutation.mutate(path)}
             onOpenSuggestedFile={() => suggestedFile && fileMutation.mutate({ filePath: suggestedFile.path })}
             onOpenWorkspace={() => workspaceMutation.mutate()}
             onSave={() => saveMutation.mutate()}
             openingFile={fileMutation.isPending}
+            recents={recents}
             saving={saveMutation.isPending}
             suggestedFileName={suggestedFile?.name ?? null}
           />
@@ -879,56 +1000,38 @@ export default function App(): React.JSX.Element {
         <TutorPane />
       </div>
 
-      <footer className="statusbar" inert={assignmentStudioOpen ? true : undefined}>
+      <footer className="statusbar" inert={assignmentStudioOpen || inviteDialogOpen ? true : undefined}>
         <span className="status-mode"><BookOpenText size={12} /> Learning mode</span>
+        {!cloudAuth.user && <span className="status-offline"><CloudOff size={11} /> Offline</span>}
         <span className="status-open-files">{documents.length} open {documents.length === 1 ? 'file' : 'files'}</span>
+        {dirtyCount > 0 && <span className="status-dirty">{dirtyCount} unsaved</span>}
         <span className="status-spacer" />
-        <span>UTF-8</span>
-        <span>Ln {cursorLine}, Col {cursorColumn}</span>
+        {activeDocument && <>
+          <span className="status-language">{LANGUAGE_LABELS[activeDocument.language] ?? activeDocument.language}</span>
+          <span>UTF-8</span>
+          <span>Ln {cursorLine}, Col {cursorColumn}</span>
+        </>}
       </footer>
 
       <AnimatePresence>
         {commandPaletteOpen && (
-          <motion.div
-            animate={{ opacity: 1 }}
-            className="command-backdrop"
-            exit={{ opacity: 0 }}
-            initial={{ opacity: 0 }}
-            onMouseDown={() => setCommandPaletteOpen(false)}
-          >
-            <motion.div
-              animate={{ opacity: 1, scale: 1, y: 0 }}
-              className="command-palette"
-              exit={{ opacity: 0, scale: 0.98, y: -8 }}
-              initial={{ opacity: 0, scale: 0.98, y: -8 }}
-              onMouseDown={(event) => event.stopPropagation()}
-            >
-              <div className="command-input"><Command size={16} /><span>Choose a workbench action</span></div>
-              <button onClick={() => { setCommandPaletteOpen(false); workspaceMutation.mutate() }} type="button">
-                <FolderOpen size={15} /><span>Open folder</span><kbd>Ctrl O</kbd>
-              </button>
-              <button disabled={!activePath} onClick={() => { setCommandPaletteOpen(false); saveMutation.mutate() }} type="button">
-                <Gauge size={15} /><span>Save active file</span><kbd>Ctrl S</kbd>
-              </button>
-              <button disabled={!workspace} onClick={() => { setCommandPaletteOpen(false); setActivity('search') }} type="button">
-                <Search size={15} /><span>Search project</span><kbd>Ctrl Shift F</kbd>
-              </button>
-              <button disabled={!workspace} onClick={() => { setCommandPaletteOpen(false); setBottomView('terminal') }} type="button">
-                <Command size={15} /><span>Focus terminal</span><kbd>Ctrl `</kbd>
-              </button>
-              <button disabled={!workspace} onClick={() => { setCommandPaletteOpen(false); setActivity('assignments'); openAssignmentStudio(false) }} type="button">
-                <BookOpenText size={15} /><span>{assignmentState?.manifest ? 'Edit assignment' : 'Create assignment'}</span>
-              </button>
-              <button onClick={() => { setCommandPaletteOpen(false); setActivity('classrooms') }} type="button">
-                <GraduationCap size={15} /><span>Open classrooms</span>
-              </button>
-              <button onClick={() => { setCommandPaletteOpen(false); importAssignmentMutation.mutate() }} type="button">
-                <FolderOpen size={15} /><span>Import assignment package</span>
-              </button>
-            </motion.div>
-          </motion.div>
+          <CommandPalette commands={paletteCommands} onClose={() => setCommandPaletteOpen(false)} />
         )}
       </AnimatePresence>
+
+      {inviteDialogOpen && pendingClassroomInvite && (
+        <JoinInviteDialog
+          busy={joinClassroomMutation.isPending}
+          inviteLink={pendingClassroomInvite}
+          onConfirm={() => {
+            const inviteLink = pendingClassroomInvite
+            setPendingClassroomInvite(null)
+            setActivity('classrooms')
+            joinClassroomMutation.mutate(inviteLink)
+          }}
+          onDecline={() => setPendingClassroomInvite(null)}
+        />
+      )}
 
       <AnimatePresence>
         {assignmentStudioOpen && workspace && (
@@ -959,8 +1062,89 @@ function LearningSidebar(): React.JSX.Element {
   return (
     <aside className="side-panel info-panel">
       <div className="panel-heading"><span>Knowledge</span><BookOpenText size={15} /></div>
-      <QuizHistory compact />
+      <KnowledgePanel />
     </aside>
+  )
+}
+
+function OfflineClassroomsSidebar({ error, onSignIn }: { error: string | null; onSignIn: () => void }): React.JSX.Element {
+  return (
+    <aside className="side-panel info-panel">
+      <div className="panel-heading"><span>Classrooms</span><GraduationCap size={15} /></div>
+      <section className="classroom-empty">
+        <div><CloudOff size={19} /></div>
+        <span className="classroom-overline">Offline mode</span>
+        <h3>Classrooms need an account.</h3>
+        <p>You are working offline. Sign in to create classrooms, join with an invite, and share assignments.</p>
+        <button className="offline-signin" onClick={onSignIn} type="button">Sign in</button>
+        {error && <p className="classroom-error" role="alert">{error}</p>}
+      </section>
+    </aside>
+  )
+}
+
+type JoinInviteDialogProps = {
+  busy: boolean
+  inviteLink: string
+  onConfirm: () => void
+  onDecline: () => void
+}
+
+function JoinInviteDialog({ busy, inviteLink, onConfirm, onDecline }: JoinInviteDialogProps): React.JSX.Element {
+  const dialogRef = useRef<HTMLDivElement | null>(null)
+  const returnFocus = useRef<HTMLElement | null>(null)
+
+  useEffect(() => {
+    returnFocus.current = document.activeElement instanceof HTMLElement ? document.activeElement : null
+    dialogRef.current?.querySelector('button')?.focus()
+    return () => returnFocus.current?.focus()
+  }, [])
+
+  const handleKeyDown = (event: React.KeyboardEvent) => {
+    if (event.key === 'Escape') {
+      event.preventDefault()
+      event.stopPropagation()
+      onDecline()
+      return
+    }
+    if (event.key !== 'Tab') return
+    const buttons = dialogRef.current?.querySelectorAll<HTMLButtonElement>('button:not(:disabled)')
+    if (!buttons?.length) return
+    const first = buttons[0]
+    const last = buttons[buttons.length - 1]
+    if (event.shiftKey && document.activeElement === first) {
+      event.preventDefault()
+      last.focus()
+    } else if (!event.shiftKey && document.activeElement === last) {
+      event.preventDefault()
+      first.focus()
+    }
+  }
+
+  return (
+    <div className="invite-backdrop" onMouseDown={onDecline} role="presentation">
+      <div
+        aria-describedby="invite-dialog-description invite-dialog-link"
+        aria-labelledby="invite-dialog-title"
+        aria-modal="true"
+        className="invite-dialog"
+        onKeyDown={handleKeyDown}
+        onMouseDown={(event) => event.stopPropagation()}
+        ref={dialogRef}
+        role="dialog"
+      >
+        <h2 id="invite-dialog-title">Join classroom from this invitation?</h2>
+        <p id="invite-dialog-description">Wormie was opened with a classroom invitation. Joining shares your account email with the classroom's teacher.</p>
+        <code id="invite-dialog-link">{inviteLink}</code>
+        <p className="invite-caution">Only join classrooms from people you know and trust.</p>
+        <div className="invite-actions">
+          <button onClick={onDecline} type="button">Decline</button>
+          <button className="invite-confirm" disabled={busy} onClick={onConfirm} type="button">
+            {busy ? 'Joining…' : 'Join classroom'}
+          </button>
+        </div>
+      </div>
+    </div>
   )
 }
 

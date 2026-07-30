@@ -1,4 +1,5 @@
 import fs from 'node:fs'
+import os from 'node:os'
 import path from 'node:path'
 import { app, clipboard, ipcMain, type IpcMainEvent, type IpcMainInvokeEvent, type WebContents } from 'electron'
 import * as pty from 'node-pty'
@@ -9,6 +10,8 @@ import {
   type TerminalSessionRequest,
   type TerminalWriteRequest
 } from '../shared/contracts'
+import { getAssignmentManifestPath } from './assignments/storage'
+import { isStudentWorkspaceRoot } from './assignments/studentWorkspace'
 import { blockedAiExecutables, restrictedTerminalEnvironment, TerminalCommandGuard } from './terminalPolicy'
 
 type TerminalSession = {
@@ -16,6 +19,7 @@ type TerminalSession = {
   dataSubscription: pty.IDisposable
   exitSubscription: pty.IDisposable
   guard: TerminalCommandGuard
+  policyMessage: string
 }
 
 const sessions = new Map<number, Map<string, TerminalSession>>()
@@ -24,15 +28,28 @@ const maxClipboardLength = 1_000_000
 const maxTerminalWriteLength = 1_000_000
 const maxSessionsPerWindow = 16
 const sessionIdPattern = /^[a-zA-Z0-9_-]{1,100}$/
-const terminalPolicyMessage = '\r\n\u001b[38;5;214m[Wormie policy] AI CLI commands are disabled in student terminals.\u001b[0m\r\n'
+const reassertPolicyPath = 'if [ -n "$WORMIE_POLICY_PATH" ] && [ "${PATH%%:*}" != "$WORMIE_POLICY_PATH" ]; then PATH="$WORMIE_POLICY_PATH:$PATH"; export PATH; fi'
+
+async function terminalPolicyMessage(workspaceRoot: string): Promise<string> {
+  const manifestStats = await fs.promises.lstat(getAssignmentManifestPath(workspaceRoot)).catch(() => null)
+  const assignmentWorkspace = manifestStats?.isFile() || await isStudentWorkspaceRoot(workspaceRoot).catch(() => true)
+  const scope = assignmentWorkspace ? 'student terminals' : 'this workspace'
+  return `\r\n\u001b[38;5;214m[Wormie policy] AI CLI commands are disabled in ${scope}.\u001b[0m\r\n`
+}
+
+function writeShellFile(filename: string, contents: string): void {
+  if (!fs.existsSync(filename) || fs.readFileSync(filename, 'utf8') !== contents) {
+    fs.writeFileSync(filename, contents, 'utf8')
+  }
+}
 
 function policyShimDirectory(): string {
   const directory = path.join(app.getPath('userData'), 'terminal-command-policy')
   fs.mkdirSync(directory, { recursive: true })
   const windows = process.platform === 'win32'
   const contents = windows
-    ? '@echo off\r\necho [Wormie policy] AI CLI commands are disabled in student terminals.\r\nexit /b 126\r\n'
-    : "#!/bin/sh\nprintf '%s\\n' '[Wormie policy] AI CLI commands are disabled in student terminals.'\nexit 126\n"
+    ? '@echo off\r\necho [Wormie policy] AI CLI commands are disabled by workspace policy.\r\nexit /b 126\r\n'
+    : "#!/bin/sh\nprintf '%s\\n' '[Wormie policy] AI CLI commands are disabled by workspace policy.'\nexit 126\n"
 
   for (const executable of blockedAiExecutables) {
     const filename = path.join(directory, windows ? `${executable}.cmd` : executable)
@@ -44,12 +61,41 @@ function policyShimDirectory(): string {
   return directory
 }
 
-function terminalEnvironment(): NodeJS.ProcessEnv {
+function policyStartupDirectory(): { zdotdir: string; posixRc: string } {
+  const directory = path.join(app.getPath('userData'), 'terminal-shell-init')
+  const zdotdir = path.join(directory, 'zdotdir')
+  fs.mkdirSync(zdotdir, { recursive: true })
+  const posixRc = path.join(directory, 'reassert-policy-path.sh')
+  writeShellFile(posixRc, `${reassertPolicyPath}\n`)
+  for (const name of ['.zshenv', '.zprofile', '.zshrc', '.zlogin']) {
+    const source = `[ -f "$WORMIE_USER_ZDOTDIR/${name}" ] && . "$WORMIE_USER_ZDOTDIR/${name}"\n`
+    const reassert = name === '.zshrc' || name === '.zlogin' ? `${reassertPolicyPath}\n` : ''
+    writeShellFile(path.join(zdotdir, name), `${source}${reassert}`)
+  }
+  return { zdotdir, posixRc }
+}
+
+function terminalEnvironment(shellName: string): NodeJS.ProcessEnv {
   const environment = restrictedTerminalEnvironment({ ...process.env, TERM: 'xterm-256color' })
+  const shimDirectory = policyShimDirectory()
   const pathKey = process.platform === 'win32'
     ? Object.keys(environment).find((key) => key.toUpperCase() === 'PATH') ?? 'Path'
     : 'PATH'
-  environment[pathKey] = `${policyShimDirectory()}${path.delimiter}${environment[pathKey] ?? ''}`
+  environment[pathKey] = `${shimDirectory}${path.delimiter}${environment[pathKey] ?? ''}`
+  if (process.platform === 'win32') return environment
+
+  // macOS path_helper and login profiles can re-prepend real bins over the shims,
+  // so each shell re-asserts the shim directory after its startup files run.
+  // ponytail: best-effort per-shell hook (zsh, bash, POSIX sh); fish keeps only the spawn-time PATH
+  environment.WORMIE_POLICY_PATH = shimDirectory
+  const startup = policyStartupDirectory()
+  if (shellName === 'zsh') {
+    environment.WORMIE_USER_ZDOTDIR = environment.ZDOTDIR ?? os.homedir()
+    environment.ZDOTDIR = startup.zdotdir
+  } else {
+    environment.PROMPT_COMMAND = reassertPolicyPath
+    environment.ENV = startup.posixRc
+  }
   return environment
 }
 
@@ -115,7 +161,7 @@ export function registerTerminalHandlers(
 ): void {
   const trusted = (event: IpcMainEvent | IpcMainInvokeEvent) => isTrustedSender(event)
 
-  ipcMain.handle(IPC_CHANNELS.terminalStart, (event, request: TerminalSessionRequest): TerminalSessionInfo => {
+  ipcMain.handle(IPC_CHANNELS.terminalStart, async (event, request: TerminalSessionRequest): Promise<TerminalSessionInfo> => {
     if (!trusted(event)) throw new Error('Terminal access was denied for this window.')
     const workspaceRoot = getWorkspaceRoot()
     if (!workspaceRoot) throw new Error('Open a workspace before starting a terminal.')
@@ -125,6 +171,7 @@ export function registerTerminalHandlers(
     if (!senderSessions?.has(request.sessionId) && (senderSessions?.size ?? 0) >= maxSessionsPerWindow) {
       throw new Error(`A window can run at most ${maxSessionsPerWindow} terminals.`)
     }
+    const policyMessage = await terminalPolicyMessage(workspaceRoot)
     stopSession(event.sender.id, request.sessionId)
 
     const shell = shellCommand()
@@ -133,12 +180,13 @@ export function registerTerminalHandlers(
       cols: terminalDimension(request.columns, 80),
       rows: terminalDimension(request.rows, 24),
       cwd: workspaceRoot,
-      env: terminalEnvironment()
+      env: terminalEnvironment(shell.name)
     })
 
     const terminalSession = {} as TerminalSession
     terminalSession.process = terminalProcess
     terminalSession.guard = new TerminalCommandGuard()
+    terminalSession.policyMessage = policyMessage
     terminalSession.dataSubscription = terminalProcess.onData((data) => {
       terminalSession.guard.observeOutput(data)
       if (!event.sender.isDestroyed()) {
@@ -174,7 +222,7 @@ export function registerTerminalHandlers(
     const result = session.guard.filter(request.data)
     if (result.data) session.process.write(result.data)
     if (result.blocked.length > 0 && !event.sender.isDestroyed()) {
-      event.sender.send(IPC_CHANNELS.terminalData, { sessionId: request.sessionId, data: terminalPolicyMessage })
+      event.sender.send(IPC_CHANNELS.terminalData, { sessionId: request.sessionId, data: session.policyMessage })
     }
   })
 

@@ -273,7 +273,7 @@ function TerminalSession({
       convertEol: false,
       cursorBlink: true,
       cursorStyle: 'bar',
-      fontFamily: "'Cascadia Code', 'SFMono-Regular', Consolas, monospace",
+      fontFamily: 'ui-monospace, "Cascadia Code", "SF Mono", Menlo, Consolas, monospace',
       fontSize: 11,
       lineHeight: 1.35,
       scrollback: 4000,

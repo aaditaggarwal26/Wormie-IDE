@@ -1,6 +1,7 @@
 import { create } from 'zustand'
 import type { CodeProposal, OpenFile, WorkspaceSnapshot } from '@shared/contracts'
 import { languageForPath, resolveProposalPath } from '../components/proposalReviewModel'
+import type { WorkbenchProblem } from '../components/workbenchViewModel'
 
 export type EditorDocument = OpenFile & {
   savedContent: string
@@ -36,12 +37,16 @@ type WorkbenchState = {
   activity: Activity
   bottomView: BottomView
   output: string[]
+  unseenOutputCount: number
+  problems: WorkbenchProblem[]
+  knowledgeVersion: number
   passingScore: number
   proposalReview: ProposalReview | null
   setWorkspace: (workspace: WorkspaceSnapshot) => void
   openDocument: (file: OpenFile, line?: number) => void
   updateDocument: (filePath: string, content: string) => void
-  markSaved: (filePath: string) => void
+  reloadDocument: (file: OpenFile) => void
+  markSaved: (filePath: string, hash?: string) => void
   closeDocument: (filePath: string) => void
   moveDocuments: (previousPath: string, nextPath: string) => void
   removeDocuments: (entryPath: string) => void
@@ -51,6 +56,8 @@ type WorkbenchState = {
   setActivity: (activity: Activity) => void
   setBottomView: (view: BottomView) => void
   addOutput: (message: string) => void
+  setProblems: (problems: WorkbenchProblem[]) => void
+  bumpKnowledgeVersion: () => void
   setPassingScore: (score: number) => void
   beginProposalReview: (proposal: CodeProposal, rootPath: string, platform: string) => void
   openProposalFile: (relativePath: string) => void
@@ -58,6 +65,16 @@ type WorkbenchState = {
   discardProposalReview: () => void
   completeProposalReview: (changedPaths: string[]) => void
 }
+
+const OUTPUT_LIMIT = 500
+
+const withOutput = (
+  state: Pick<WorkbenchState, 'output' | 'bottomView' | 'unseenOutputCount'>,
+  message: string
+): Pick<WorkbenchState, 'output' | 'unseenOutputCount'> => ({
+  output: [...state.output, message].slice(-OUTPUT_LIMIT),
+  unseenOutputCount: state.bottomView === 'output' ? 0 : state.unseenOutputCount + 1
+})
 
 export const useWorkbench = create<WorkbenchState>((set) => ({
   workspace: null,
@@ -69,6 +86,9 @@ export const useWorkbench = create<WorkbenchState>((set) => ({
   activity: 'explorer',
   bottomView: 'output',
   output: ['Workbench ready. Open a folder to begin.'],
+  unseenOutputCount: 0,
+  problems: [],
+  knowledgeVersion: 0,
   passingScore: 80,
   proposalReview: null,
   setWorkspace: (workspace) =>
@@ -80,7 +100,7 @@ export const useWorkbench = create<WorkbenchState>((set) => ({
         activePath: changedWorkspace ? null : state.activePath,
         revealLine: changedWorkspace ? null : state.revealLine,
         proposalReview: changedWorkspace ? null : state.proposalReview,
-        output: changedWorkspace ? [...state.output, `Opened workspace ${workspace.name}.`] : state.output
+        ...(changedWorkspace ? withOutput(state, `Opened workspace ${workspace.name}.`) : {})
       }
     }),
   openDocument: (file, line) =>
@@ -100,12 +120,20 @@ export const useWorkbench = create<WorkbenchState>((set) => ({
         document.path === filePath ? { ...document, content } : document
       )
     })),
-  markSaved: (filePath) =>
+  reloadDocument: (file) =>
     set((state) => ({
       documents: state.documents.map((document) =>
-        document.path === filePath ? { ...document, savedContent: document.content } : document
+        document.path === file.path ? { ...document, ...file, savedContent: file.content } : document
+      )
+    })),
+  markSaved: (filePath, hash) =>
+    set((state) => ({
+      documents: state.documents.map((document) =>
+        document.path === filePath
+          ? { ...document, savedContent: document.content, ...(hash ? { hash } : {}) }
+          : document
       ),
-      output: [...state.output, `Saved ${filePath}.`]
+      ...withOutput(state, `Saved ${filePath}.`)
     })),
   closeDocument: (filePath) =>
     set((state) => {
@@ -152,11 +180,13 @@ export const useWorkbench = create<WorkbenchState>((set) => ({
   setCursorPosition: (cursorLine, cursorColumn) => set({ cursorLine, cursorColumn }),
   setActivePath: (activePath) => set({ activePath }),
   setActivity: (activity) => set({ activity }),
-  setBottomView: (bottomView) => set({ bottomView }),
-  addOutput: (message) => set((state) => ({
-    bottomView: 'output',
-    output: [...state.output, message]
+  setBottomView: (bottomView) => set((state) => ({
+    bottomView,
+    unseenOutputCount: bottomView === 'output' ? 0 : state.unseenOutputCount
   })),
+  addOutput: (message) => set((state) => withOutput(state, message)),
+  setProblems: (problems) => set({ problems }),
+  bumpKnowledgeVersion: () => set((state) => ({ knowledgeVersion: state.knowledgeVersion + 1 })),
   setPassingScore: (passingScore) => set({ passingScore }),
   beginProposalReview: (proposal, rootPath, platform) => set((state) => {
     const files = proposal.changes.map((change) => ({
@@ -243,3 +273,21 @@ export const useWorkbench = create<WorkbenchState>((set) => ({
     }
   })
 }))
+
+/**
+ * Re-reads clean open documents from disk after an out-of-editor mutation (Replace All,
+ * git discard), so the editor never shows stale content that a later save would write back.
+ * Dirty documents are left alone; their save is protected by the writeFile hash guard.
+ */
+export async function reloadCleanDocumentsFromDisk(): Promise<void> {
+  const { documents, reloadDocument } = useWorkbench.getState()
+  await Promise.all(documents.map(async (document) => {
+    if (document.content !== document.savedContent) return
+    try {
+      const file = await window.desktop.readFile(document.path)
+      if (file.content !== document.content || file.hash !== document.hash) reloadDocument(file)
+    } catch {
+      // The file may have been removed or become unreadable; keep the open buffer as-is.
+    }
+  }))
+}

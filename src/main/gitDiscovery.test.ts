@@ -2,7 +2,7 @@ import { promises as fs } from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
 import { afterEach, beforeEach, describe, expect, it } from 'vitest'
-import { findGitRepositories } from './gitDiscovery'
+import { createTtlCache, findGitRepositories } from './gitDiscovery'
 
 describe('findGitRepositories', () => {
   let temporaryRoot: string
@@ -28,5 +28,34 @@ describe('findGitRepositories', () => {
 
     const repositories = await findGitRepositories(temporaryRoot)
     expect(repositories.sort()).toEqual([firstRepository, secondRepository].sort())
+  })
+
+  it('reuses the cached result while the TTL has not expired', async () => {
+    await expect(findGitRepositories(temporaryRoot)).resolves.toEqual([])
+    await fs.mkdir(path.join(temporaryRoot, '.git'))
+    await expect(findGitRepositories(temporaryRoot)).resolves.toEqual([])
+  })
+})
+
+describe('createTtlCache', () => {
+  it('serves entries until the TTL expires', () => {
+    let clock = 0
+    const cache = createTtlCache<string>(3_000, () => clock)
+    cache.set('workspace', 'value')
+    expect(cache.get('workspace')).toBe('value')
+    clock = 2_999
+    expect(cache.get('workspace')).toBe('value')
+    clock = 3_000
+    expect(cache.get('workspace')).toBeUndefined()
+  })
+
+  it('refreshes the expiry when a key is set again', () => {
+    let clock = 0
+    const cache = createTtlCache<string>(3_000, () => clock)
+    cache.set('workspace', 'first')
+    clock = 2_000
+    cache.set('workspace', 'second')
+    clock = 4_000
+    expect(cache.get('workspace')).toBe('second')
   })
 })

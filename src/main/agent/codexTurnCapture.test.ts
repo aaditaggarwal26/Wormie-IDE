@@ -63,6 +63,16 @@ describe('CodexTurnCapture', () => {
     await expect(completion).rejects.toMatchObject({ name: 'AbortError' })
   })
 
+  it('forwards agent-message deltas only for the matching thread', () => {
+    const deltas: string[] = []
+    const capture = new CodexTurnCapture('thread-a', undefined, (text) => deltas.push(text))
+    capture.accept('item/agentMessage/delta', { threadId: 'thread-a', turnId: 'turn-a', delta: '{"ok":' })
+    capture.accept('item/agentMessage/delta', { threadId: 'thread-b', turnId: 'turn-a', delta: 'ignored' })
+    capture.accept('item/agentMessage/delta', { threadId: 'thread-a', turnId: 'turn-a', delta: 'true}' })
+
+    expect(deltas).toEqual(['{"ok":', 'true}'])
+  })
+
   it('reports only allowlisted protocol metadata', () => {
     const events: Array<[string, string]> = []
     const capture = new CodexTurnCapture('thread-a', (method, detail) => events.push([method, detail]))

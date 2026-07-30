@@ -1,5 +1,6 @@
+import path from 'node:path'
 import { describe, expect, it } from 'vitest'
-import { buildStagedChangeInput, validateCommitMessage } from './gitChange'
+import { buildStagedChangeInput, validateCommitMessage, validateRepositoryPaths } from './gitChange'
 import { classifyChange, defaultUnderstandingSettings } from './understanding/significance'
 import { fingerprintChange } from './understanding/fingerprint'
 
@@ -32,5 +33,31 @@ describe('staged change understanding', () => {
     expect(validateCommitMessage('feat: protect session cookies')).toBe('feat: protect session cookies')
     expect(() => validateCommitMessage('   ')).toThrow(/message/i)
     expect(() => validateCommitMessage('x'.repeat(2_001))).toThrow(/2,000/i)
+  })
+})
+
+describe('validateRepositoryPaths', () => {
+  const repositoryRoot = path.resolve('repository')
+
+  it('normalizes relative and absolute paths inside the repository', () => {
+    expect(validateRepositoryPaths(repositoryRoot, ['src/index.ts'])).toEqual(['src/index.ts'])
+    expect(validateRepositoryPaths(repositoryRoot, [path.join(repositoryRoot, 'src', 'index.ts')])).toEqual([
+      'src/index.ts'
+    ])
+  })
+
+  it('rejects traversal, foreign paths, and empty selections', () => {
+    expect(() => validateRepositoryPaths(repositoryRoot, ['../secret.txt'])).toThrow(/outside the selected repository/)
+    expect(() => validateRepositoryPaths(repositoryRoot, [path.resolve('elsewhere', 'file.ts')])).toThrow(
+      /outside the selected repository/
+    )
+    expect(() => validateRepositoryPaths(repositoryRoot, ['.'])).toThrow(/outside the selected repository/)
+    expect(() => validateRepositoryPaths(repositoryRoot, [])).toThrow(/at least one file/)
+    expect(() => validateRepositoryPaths(repositoryRoot, [42])).toThrow(/valid repository files/)
+  })
+
+  it('protects Git and Wormie metadata from repository file operations', () => {
+    expect(() => validateRepositoryPaths(repositoryRoot, ['.git/config'])).toThrow(/managed by Wormie/)
+    expect(() => validateRepositoryPaths(repositoryRoot, ['.wormie/assignment.json'])).toThrow(/managed by Wormie/)
   })
 })

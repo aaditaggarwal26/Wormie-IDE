@@ -1,7 +1,7 @@
 import { createHash, randomUUID } from 'node:crypto'
 import { promises as fs } from 'node:fs'
 import path from 'node:path'
-import { app, BrowserWindow, dialog, ipcMain, safeStorage, shell, type MessageBoxOptions, type WebContents } from 'electron'
+import { app, BrowserWindow, dialog, ipcMain, safeStorage, shell, type IpcMainEvent, type IpcMainInvokeEvent, type MessageBoxOptions, type WebContents } from 'electron'
 import type Store from 'electron-store'
 import {
   IPC_CHANNELS,
@@ -10,8 +10,10 @@ import {
   type AgentActivityFile,
   type AgentActivityPhase,
   type AgentConfigUpdate,
+  type AgentStreamDelta,
   type ApplyProposalRequest,
   type AppliedProposal,
+  type ChangeUnderstandingPreparation,
   type CodeProposal,
   type ChangeInput,
   type LearningRequest,
@@ -22,14 +24,16 @@ import {
 } from '../../shared/contracts'
 import { isPathInside, validateEntryName } from '../pathSafety'
 import { readAssignment } from '../assignments/storage'
-import { appendAiActivity, type AssignmentAiActivityInput } from '../assignments/activity'
+import { appendAiActivity, canRecordAiActivity, readAiActivity, type AssignmentAiActivityInput } from '../assignments/activity'
+import { readProgress } from '../assignments/progress'
 import type { AppPreferences } from '../preferences'
 import { createWorkspaceSnapshot } from '../workspace'
-import { buildWorkspaceContext } from './context'
+import { buildWorkspaceContext, bumpWorkspaceContextRevision, workspaceContextRevision } from './context'
 import { CodexAppServer } from './codexAppServer'
 import { sanitizeAgentActivity } from './activity'
 import { gradeQuiz, type AnswerKey } from './grading'
-import { ModelGateway, validateBaseUrl } from './provider'
+import { createSerialQueue, operationTimeoutMs, timeoutErrorMessage } from './modelPolicy'
+import { ModelGateway, validateBaseUrl, type ModelOperation } from './provider'
 import { materializeProposalEdits, type ResolvedProposalTextEdit } from './proposalEdits'
 import { hasReviewedChange, resolveReviewedChanges } from './proposalReview'
 import { changeConceptDraftSchema, learningDraftSchema, proposalDraftSchema, remediationDraftSchema, semanticGradeSchema, understandingQuizDraftSchema } from './schemas'
@@ -39,6 +43,7 @@ type InternalSession = {
   publicSession: LearningSession
   answerKey: AnswerKey
   contextRequest: LearningRequest
+  context: { revision: number; value: string }
   workspaceRoot: string
   assignmentId: string | null
   assignmentRevision: string | null
@@ -64,7 +69,11 @@ type InternalProposal = {
   workspaceRoot: string
   createdAt: number
   changeInput: ChangeInput
+  runId: string
+  understandingPrep: Promise<ChangeUnderstandingPreparation> | null
 }
+
+type RunActivity = { sender: WebContents; runId: string }
 
 const defaultConfig = {
   provider: 'openai-compatible' as const,
@@ -137,13 +146,28 @@ export function registerAgentHandlers(
   store: Store<AppPreferences>,
   getWorkspaceRoot: () => string | null,
   understanding: UnderstandingController,
-  progressStorageRoot: string
+  progressStorageRoot: string,
+  isTrustedSender: (event: IpcMainEvent | IpcMainInvokeEvent) => boolean
 ): void {
+  const assertTrusted = (event: IpcMainInvokeEvent) => {
+    if (!isTrustedSender(event)) throw new Error('AI access was denied for this window.')
+  }
   const sessions = new Map<string, InternalSession>()
   const proposals = new Map<string, InternalProposal>()
   let sessionApiKey: string | null = null
-  let activeController: AbortController | null = null
-  let activeActivity: { sender: WebContents; runId: string } | null = null
+  const enqueueModelTask = createSerialQueue()
+  let activeModelRun: { controller: AbortController; activity: RunActivity | null } | null = null
+  // Controllers for active AND queued model tasks, keyed by runId, so Stop targets the
+  // user's own request and rejecting a proposal aborts its background understanding prep.
+  const runControllers = new Map<string, Set<AbortController>>()
+
+  function abortRun(runId: string): boolean {
+    const controllers = runControllers.get(runId)
+    if (!controllers?.size) return false
+    for (const controller of [...controllers]) controller.abort()
+    return true
+  }
+
   const codexRuntime = new CodexAppServer(path.join(app.getPath('userData'), 'codex'))
 
   app.once('before-quit', () => codexRuntime.stop())
@@ -218,6 +242,21 @@ export function registerAgentHandlers(
     await appendAiActivity(progressStorageRoot, rootPath, assignment.manifest, assignment.revision, input)
   }
 
+  async function assertAssignmentActivityRecordable(rootPath: string): Promise<string | undefined> {
+    const assignment = await readAssignment(rootPath)
+    if (!assignment.manifest || !assignment.revision) return undefined
+    const progress = await readProgress(progressStorageRoot, rootPath, assignment.manifest, assignment.revision)
+    if (!progress) return undefined
+    const events = progress.evidenceConsent.includeAiActivity
+      ? await readAiActivity(progressStorageRoot, rootPath, assignment.manifest, assignment.revision)
+      : []
+    const recordability = canRecordAiActivity(progress.status, events.length)
+    if (!recordability.allowed) {
+      throw new Error(recordability.warning ?? 'AI activity cannot be recorded for this assignment.')
+    }
+    return recordability.warning
+  }
+
   function validateRunId(value: unknown): string {
     if (typeof value !== 'string' || !/^[A-Za-z0-9_-]{1,100}$/.test(value)) throw new Error('Invalid agent activity run.')
     return value
@@ -253,71 +292,123 @@ export function registerAgentHandlers(
     emitActivity(sender, runId, { kind: 'files', phase, label, state: 'completed', files })
   }
 
-  async function runModel<T>(
+  function emitStreamDelta(sender: WebContents, runId: string, operation: string, text: string, reset?: boolean): void {
+    if (sender.isDestroyed() || !text) return
+    const delta: AgentStreamDelta = { runId, operation, text, ...(reset ? { reset: true } : {}) }
+    sender.send(IPC_CHANNELS.agentStreamDelta, delta)
+  }
+
+  function runModel<T>(
+    kind: ModelOperation,
     operation: (
       gateway: ModelGateway,
       signal: AbortSignal,
-      onProtocolEvent?: (method: string, detail: string) => void
+      onProtocolEvent?: (method: string, detail: string) => void,
+      onDelta?: (text: string, reset?: boolean) => void
     ) => Promise<T>,
-    activity?: { sender: WebContents; runId: string }
+    activity?: RunActivity
   ): Promise<T> {
-    if (activeController) throw new Error('Another AI request is already running.')
+    // Created before enqueueing so a queued task can be cancelled before it starts.
     const controller = new AbortController()
-    activeController = controller
-    activeActivity = activity ?? null
-    const timeout = setTimeout(() => controller.abort(), 120_000)
-    const key = readApiKey()
-    try {
-      const onProtocolEvent = activity
-        ? (method: string, detail: string) => emitActivity(activity.sender, activity.runId, {
-            kind: 'protocol',
-            phase: 'model',
-            label: 'Codex runtime event',
-            state: method === 'turn/completed' ? 'completed' : 'active',
-            protocolMethod: method,
-            detail
-          })
-        : undefined
-      return await operation(new ModelGateway(getConfig(), key.value, codexRuntime), controller.signal, onProtocolEvent)
-    } catch (error) {
-      const cleaned = cleanError(error, key.value)
-      if (activity) emitPhase(
-        activity.sender,
-        activity.runId,
-        'model',
-        cleaned.message === 'The AI request was cancelled.' ? 'AI request stopped' : 'AI request failed',
-        cleaned.message === 'The AI request was cancelled.' ? 'stopped' : 'failed',
-        cleaned.message
-      )
-      throw cleaned
-    } finally {
-      clearTimeout(timeout)
-      if (activeController === controller) activeController = null
-      if (activeActivity?.runId === activity?.runId) activeActivity = null
+    if (activity) {
+      const controllers = runControllers.get(activity.runId) ?? new Set()
+      controllers.add(controller)
+      runControllers.set(activity.runId, controllers)
     }
+    let taskStarted = false
+    const queued = enqueueModelTask(async () => {
+      taskStarted = true
+      const run = { controller, activity: activity ?? null }
+      activeModelRun = run
+      let timedOut = false
+      const timeout = setTimeout(() => {
+        timedOut = true
+        controller.abort()
+      }, operationTimeoutMs(kind))
+      const key = readApiKey()
+      try {
+        if (controller.signal.aborted) throw new DOMException('The AI request was cancelled.', 'AbortError')
+        const onProtocolEvent = activity
+          ? (method: string, detail: string) => emitActivity(activity.sender, activity.runId, {
+              kind: 'protocol',
+              phase: 'model',
+              label: 'Codex runtime event',
+              state: method === 'turn/completed' ? 'completed' : 'active',
+              protocolMethod: method,
+              detail
+            })
+          : undefined
+        const onDelta = activity
+          ? (text: string, reset?: boolean) => emitStreamDelta(activity.sender, activity.runId, kind, text, reset)
+          : undefined
+        return await operation(new ModelGateway(getConfig(), key.value, codexRuntime), controller.signal, onProtocolEvent, onDelta)
+      } catch (error) {
+        const cleaned = timedOut && error instanceof Error && error.name === 'AbortError'
+          ? new Error(timeoutErrorMessage(kind))
+          : cleanError(error, key.value)
+        if (activity) emitPhase(
+          activity.sender,
+          activity.runId,
+          'model',
+          cleaned.message === 'The AI request was cancelled.' ? 'AI request stopped' : 'AI request failed',
+          cleaned.message === 'The AI request was cancelled.' ? 'stopped' : 'failed',
+          cleaned.message
+        )
+        throw cleaned
+      } finally {
+        clearTimeout(timeout)
+        if (activeModelRun === run) activeModelRun = null
+      }
+    })
+    if (!activity) return queued
+    void queued.then(() => undefined, () => undefined).then(() => {
+      const controllers = runControllers.get(activity.runId)
+      controllers?.delete(controller)
+      if (controllers?.size === 0) runControllers.delete(activity.runId)
+    })
+    // Rejects promptly when the user cancels while this task is still queued; once the
+    // task has started, its own catch path decides the message (cancel vs. timeout).
+    return Promise.race([queued, new Promise<never>((_resolve, reject) => {
+      const failIfQueued = () => {
+        if (!taskStarted) reject(new DOMException('The AI request was cancelled.', 'AbortError'))
+      }
+      if (controller.signal.aborted) failIfQueued()
+      else controller.signal.addEventListener('abort', failIfQueued, { once: true })
+    })])
   }
 
   understanding.setAi({
-    extractConcepts: (prompt) => runModel((gateway, signal) => gateway.generateStructured('change-concepts', prompt, changeConceptDraftSchema, signal)),
-    generateQuiz: (prompt) => runModel((gateway, signal) => gateway.generateStructured('understanding-quiz', prompt, understandingQuizDraftSchema, signal)),
-    gradeAnswer: (prompt) => runModel((gateway, signal) => gateway.generateStructured('semantic-grade', prompt, semanticGradeSchema, signal)),
-    generateRemediation: (prompt) => runModel((gateway, signal) => gateway.generateStructured('remediation', prompt, remediationDraftSchema, signal)),
+    extractConcepts: (prompt, activity) => runModel('change-concepts', (gateway, signal, onProtocolEvent, onDelta) => gateway.generateStructured('change-concepts', prompt, changeConceptDraftSchema, signal, onProtocolEvent, onDelta), activity),
+    generateQuiz: (prompt, activity) => runModel('understanding-quiz', (gateway, signal, onProtocolEvent, onDelta) => gateway.generateStructured('understanding-quiz', prompt, understandingQuizDraftSchema, signal, onProtocolEvent, onDelta), activity),
+    gradeAnswer: (prompt) => runModel('semantic-grade', (gateway, signal) => gateway.generateStructured('semantic-grade', prompt, semanticGradeSchema, signal)),
+    generateRemediation: (prompt) => runModel('remediation', (gateway, signal) => gateway.generateStructured('remediation', prompt, remediationDraftSchema, signal)),
     modelIdentifier: () => getConfig().model || 'codex-default'
   })
 
-  ipcMain.handle(IPC_CHANNELS.agentGetConfig, getConfig)
+  ipcMain.handle(IPC_CHANNELS.agentGetConfig, (event) => {
+    assertTrusted(event)
+    return getConfig()
+  })
 
-  ipcMain.handle(IPC_CHANNELS.agentGetCodexAccount, () => codexRuntime.getAccountStatus())
+  ipcMain.handle(IPC_CHANNELS.agentGetCodexAccount, (event) => {
+    assertTrusted(event)
+    return codexRuntime.getAccountStatus()
+  })
 
-  ipcMain.handle(IPC_CHANNELS.agentConnectCodexAccount, () => codexRuntime.connectChatGpt((url) => shell.openExternal(url)))
+  ipcMain.handle(IPC_CHANNELS.agentConnectCodexAccount, (event) => {
+    assertTrusted(event)
+    return codexRuntime.connectChatGpt((url) => shell.openExternal(url))
+  })
 
-  ipcMain.handle(IPC_CHANNELS.agentSetPassingScore, (_event, rawScore: number): number => {
+  ipcMain.handle(IPC_CHANNELS.agentSetPassingScore, (event, rawScore: number): number => {
+    assertTrusted(event)
     if (!Number.isInteger(rawScore) || rawScore < 60 || rawScore > 100) throw new Error('Passing score must be between 60 and 100.')
     store.set('learningPassingScore', rawScore)
     return rawScore
   })
 
-  ipcMain.handle(IPC_CHANNELS.agentSaveConfig, (_event, update: AgentConfigUpdate): AgentConfig => {
+  ipcMain.handle(IPC_CHANNELS.agentSaveConfig, (event, update: AgentConfigUpdate): AgentConfig => {
+    assertTrusted(event)
     if (!update || !['openai-compatible', 'codex-account'].includes(update.provider)) {
       throw new Error('Choose a supported AI provider.')
     }
@@ -355,6 +446,7 @@ export function registerAgentHandlers(
   })
 
   ipcMain.handle(IPC_CHANNELS.agentStartLearning, async (event, request: LearningRequest): Promise<LearningSession> => {
+    assertTrusted(event)
     pruneExpired()
     const runId = validateRunId(request?.runId)
     const rootPath = getWorkspaceRoot()
@@ -362,6 +454,8 @@ export function registerAgentHandlers(
     const intent = typeof request?.request === 'string' ? request.request.trim() : ''
     if (!intent || intent.length > maxRequestLength) throw new Error('Describe the change in 1 to 4,000 characters.')
     const assignmentPolicy = await currentAssignmentPolicy(rootPath)
+    const activityWarning = await assertAssignmentActivityRecordable(rootPath)
+    if (activityWarning) emitPhase(event.sender, runId, 'context', activityWarning, 'completed')
     const passingScore = assignmentPolicy.passingScore
     const contextRequest: LearningRequest = {
       runId,
@@ -372,10 +466,11 @@ export function registerAgentHandlers(
         : []
     }
     emitPhase(event.sender, runId, 'context', 'Gathering workspace context', 'active')
+    const contextRevision = workspaceContextRevision()
     const context = await buildWorkspaceContext(rootPath, contextRequest)
     emitPhase(event.sender, runId, 'context', 'Workspace context ready', 'completed', `${contextRequest.openPaths?.length ?? 0} open files considered`)
     emitPhase(event.sender, runId, 'learning', 'Preparing the learning plan', 'active')
-    const draft = await runModel((gateway, signal, onProtocolEvent) => gateway.generateStructured(
+    const draft = await runModel('learning', (gateway, signal, onProtocolEvent, onDelta) => gateway.generateStructured(
       'learning',
       `Analyze this requested change and teach only the prerequisite concepts. Do not provide implementation code yet.
 Create 2-5 concise concept lessons and 3-5 multiple-choice questions that test applied understanding, not trivia.
@@ -383,7 +478,8 @@ Create 2-5 concise concept lessons and 3-5 multiple-choice questions that test a
 <user-request>\n${intent}\n</user-request>\n\n${context}`,
       learningDraftSchema,
       signal,
-      onProtocolEvent
+      onProtocolEvent,
+      onDelta
     ), { sender: event.sender, runId })
     emitPhase(event.sender, runId, 'validation', 'Structured learning plan validated', 'completed')
 
@@ -410,6 +506,7 @@ Create 2-5 concise concept lessons and 3-5 multiple-choice questions that test a
         explanation: question.explanation
       })),
       contextRequest,
+      context: { revision: contextRevision, value: context },
       workspaceRoot: rootPath,
       assignmentId: assignmentPolicy.assignmentId,
       assignmentRevision: assignmentPolicy.assignmentRevision,
@@ -431,6 +528,7 @@ Create 2-5 concise concept lessons and 3-5 multiple-choice questions that test a
   })
 
   ipcMain.handle(IPC_CHANNELS.agentSubmitQuiz, async (event, submission: QuizSubmission): Promise<QuizResult> => {
+    assertTrusted(event)
     pruneExpired()
     const session = sessions.get(submission?.sessionId)
     if (!session) throw new Error('This learning session expired. Start the request again.')
@@ -451,6 +549,7 @@ Create 2-5 concise concept lessons and 3-5 multiple-choice questions that test a
   })
 
   ipcMain.handle(IPC_CHANNELS.agentGenerateProposal, async (event, sessionId: string): Promise<CodeProposal> => {
+    assertTrusted(event)
     pruneExpired()
     const session = sessions.get(sessionId)
     if (!session) throw new Error('This learning session expired. Start the request again.')
@@ -461,9 +560,13 @@ Create 2-5 concise concept lessons and 3-5 multiple-choice questions that test a
     await assertSessionPolicy(session, rootPath, true)
     const runId = session.publicSession.runId
     emitPhase(event.sender, runId, 'proposal', 'Preparing proposed files', 'active')
-    const currentContext = await buildWorkspaceContext(rootPath, session.contextRequest)
+    const contextRevision = workspaceContextRevision()
+    const currentContext = session.context.revision === contextRevision
+      ? session.context.value
+      : await buildWorkspaceContext(rootPath, session.contextRequest)
+    session.context = { revision: contextRevision, value: currentContext }
 
-    const draft = await runModel((gateway, signal, onProtocolEvent) => gateway.generateStructured(
+    const draft = await runModel('proposal', (gateway, signal, onProtocolEvent, onDelta) => gateway.generateStructured(
       'proposal',
       `Create a minimal, production-quality implementation for the request below.
 Use only relative workspace paths. For an update, return exact oldText/newText edits instead of the complete file.
@@ -477,7 +580,8 @@ Prefer the smallest coherent change and include concrete verification steps.
 <user-request>\n${session.publicSession.request}\n</user-request>\n\n${currentContext}`,
       proposalDraftSchema,
       signal,
-      onProtocolEvent
+      onProtocolEvent,
+      onDelta
     ), { sender: event.sender, runId })
     emitPhase(event.sender, runId, 'validation', 'Validating proposed file changes', 'active')
 
@@ -578,17 +682,20 @@ Prefer the smallest coherent change and include concrete verification steps.
       summary: draft.summary,
       paths: draft.changes.map((change) => change.relativePath)
     })
-    proposals.set(proposalId, { publicProposal, changes: internalChanges, workspaceRoot: rootPath, createdAt: Date.now(), changeInput })
-    try {
-      publicProposal.understanding = await understanding.prepare(changeInput)
-    } catch (error) {
-      const analysis = understanding.analyze(changeInput)
-      publicProposal.understanding = {
-        changeId: changeInput.id,
-        ...analysis,
-        gate: null,
-        generationError: cleanError(error).message
-      }
+    const analysis = understanding.analyze(changeInput)
+    publicProposal.understanding = { changeId: changeInput.id, ...analysis, gate: null }
+    const internalProposal: InternalProposal = {
+      publicProposal,
+      changes: internalChanges,
+      workspaceRoot: rootPath,
+      createdAt: Date.now(),
+      changeInput,
+      runId,
+      understandingPrep: null
+    }
+    proposals.set(proposalId, internalProposal)
+    if (analysis.significance.quizRequired) {
+      internalProposal.understandingPrep = prepareProposalUnderstanding(internalProposal, { sender: event.sender, runId })
     }
     emitPhase(event.sender, runId, 'validation', 'Proposal validated', 'completed')
     emitPhase(event.sender, runId, 'proposal', 'Proposal ready for review', 'completed', `${draft.changes.length} file${draft.changes.length === 1 ? '' : 's'} proposed`)
@@ -597,25 +704,61 @@ Prefer the smallest coherent change and include concrete verification steps.
     return publicProposal
   })
 
-  ipcMain.handle(IPC_CHANNELS.agentPrepareProposalQuiz, async (_event, proposalId: string) => {
+  async function prepareProposalUnderstanding(proposal: InternalProposal, activity: RunActivity): Promise<ChangeUnderstandingPreparation> {
+    emitPhase(activity.sender, activity.runId, 'quiz', 'Preparing the change understanding check', 'active')
+    try {
+      const prepared = await understanding.prepare(proposal.changeInput, false, activity)
+      proposal.publicProposal.understanding = prepared
+      emitPhase(activity.sender, activity.runId, 'quiz', 'Understanding check ready', 'completed')
+      return prepared
+    } catch (error) {
+      const cleaned = cleanError(error)
+      const prepared: ChangeUnderstandingPreparation = {
+        changeId: proposal.changeInput.id,
+        ...understanding.analyze(proposal.changeInput),
+        gate: null,
+        generationError: cleaned.message
+      }
+      proposal.publicProposal.understanding = prepared
+      emitPhase(activity.sender, activity.runId, 'quiz', 'Understanding check generation failed', 'failed', cleaned.message)
+      return prepared
+    }
+  }
+
+  ipcMain.handle(IPC_CHANNELS.agentPrepareProposalQuiz, async (event, proposalId: string) => {
+    assertTrusted(event)
     pruneExpired()
     if (typeof proposalId !== 'string' || proposalId.length > 200) throw new Error('Invalid proposal ID.')
     const proposal = proposals.get(proposalId)
     if (!proposal) throw new Error('This proposal expired. Generate a fresh proposal.')
+    const pending = proposal.understandingPrep
+    proposal.understandingPrep = null
+    if (pending) {
+      const prepared = await pending
+      if (prepared.gate) {
+        proposal.publicProposal.understanding = prepared
+        return prepared
+      }
+    }
     const prepared = await understanding.prepare(proposal.changeInput, true)
     proposal.publicProposal.understanding = prepared
     return prepared
   })
 
-  ipcMain.handle(IPC_CHANNELS.agentRejectProposal, (_event, proposalId: string): void => {
+  ipcMain.handle(IPC_CHANNELS.agentRejectProposal, (event, proposalId: string): void => {
+    assertTrusted(event)
     if (typeof proposalId !== 'string' || proposalId.length > 200) throw new Error('Invalid proposal ID.')
     const proposal = proposals.get(proposalId)
     if (!proposal) return
+    // Stop the rejected change's background understanding prep so it neither burns model
+    // calls, blocks the queue, nor records a gate for a change the user already rejected.
+    if (proposal.understandingPrep) abortRun(proposal.runId)
     understanding.gates.recordRejected(proposal.changeInput, understanding.analyze(proposal.changeInput).significance)
     proposals.delete(proposalId)
   })
 
   ipcMain.handle(IPC_CHANNELS.agentApplyProposal, async (event, request: ApplyProposalRequest): Promise<AppliedProposal> => {
+    assertTrusted(event)
     pruneExpired()
     const proposalId = request?.proposalId
     if (typeof proposalId !== 'string' || proposalId.length > 200 || !Array.isArray(request.files)) {
@@ -633,6 +776,7 @@ Prefer the smallest coherent change and include concrete verification steps.
     if (!rootPath) throw new Error('Open a workspace first.')
     if (rootPath !== proposal.workspaceRoot) throw new Error('Return to the workspace where this proposal was generated.')
     await assertSessionPolicy(session, rootPath, true)
+    if (proposal.understandingPrep) await proposal.understandingPrep
     const analysis = understanding.analyze(proposal.changeInput)
     if (analysis.significance.quizRequired) {
       understanding.gates.assertUnlocked(proposal.changeInput.id, proposal.changeInput.source, analysis.fingerprint)
@@ -685,7 +829,6 @@ Prefer the smallest coherent change and include concrete verification steps.
         originals.set(change.absolutePath, change.action === 'update' ? await fs.readFile(change.absolutePath, 'utf8') : null)
         await fs.writeFile(change.absolutePath, change.reviewedContent, change.action === 'create' ? { encoding: 'utf8', flag: 'wx' } : 'utf8')
       }
-      await recordAssignmentActivity(rootPath, { type: 'apply', proposalId, applied: true, paths: selectedChanges.map((change) => change.relativePath) })
     } catch (error) {
       for (const [filePath, content] of [...originals.entries()].reverse()) {
         if (content === null) await fs.unlink(filePath).catch(() => undefined)
@@ -694,6 +837,10 @@ Prefer the smallest coherent change and include concrete verification steps.
       emitPhase(event.sender, runId, 'apply', 'File changes rolled back', 'failed', cleanError(error).message)
       throw error
     }
+
+    bumpWorkspaceContextRevision()
+    await recordAssignmentActivity(rootPath, { type: 'apply', proposalId, applied: true, paths: selectedChanges.map((change) => change.relativePath) })
+      .catch((error) => console.warn('Applied files were kept, but AI activity evidence was not recorded:', cleanError(error).message))
 
     proposals.delete(proposalId)
     const changedPaths = selectedChanges.map((change) => change.absolutePath)
@@ -707,8 +854,17 @@ Prefer the smallest coherent change and include concrete verification steps.
     }
   })
 
-  ipcMain.on(IPC_CHANNELS.agentCancel, () => {
-    if (activeActivity) emitPhase(activeActivity.sender, activeActivity.runId, 'complete', 'AI request stopped', 'stopped')
-    activeController?.abort()
+  ipcMain.on(IPC_CHANNELS.agentCancel, (event, rawRunId?: unknown) => {
+    if (!isTrustedSender(event)) return
+    // Cancel only the caller's run when it names one, so Stop never kills an unrelated
+    // background task (e.g. another proposal's understanding prep) instead of the request.
+    if (typeof rawRunId === 'string' && /^[A-Za-z0-9_-]{1,100}$/.test(rawRunId)) {
+      if (abortRun(rawRunId)) emitPhase(event.sender, rawRunId, 'complete', 'AI request stopped', 'stopped')
+      return
+    }
+    const run = activeModelRun
+    if (!run) return
+    if (run.activity) emitPhase(run.activity.sender, run.activity.runId, 'complete', 'AI request stopped', 'stopped')
+    run.controller.abort()
   })
 }

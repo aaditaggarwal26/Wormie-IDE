@@ -2,7 +2,7 @@ import { existsSync, promises as fs } from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
 import { afterEach, describe, expect, it } from 'vitest'
-import { CodexAppServer, restrictedThreadConfig, resolveCodexExecutable } from './codexAppServer'
+import { AccountStatusCache, CodexAppServer, restrictedThreadConfig, resolveCodexExecutable, type CodexAccountStatus } from './codexAppServer'
 
 const temporaryHomes: string[] = []
 
@@ -13,6 +13,31 @@ afterEach(async () => {
     maxRetries: 8,
     retryDelay: 100
   })))
+})
+
+describe('AccountStatusCache', () => {
+  const connected: CodexAccountStatus = { available: true, connected: true, email: 'a@b.c', planType: 'plus', authMode: 'chatgpt' }
+
+  it('returns a cached status only until the TTL expires', () => {
+    const cache = new AccountStatusCache(1_000)
+    cache.set(connected, 10_000)
+    expect(cache.get(10_999)).toEqual(connected)
+    expect(cache.get(11_000)).toBeNull()
+  })
+
+  it('never caches unavailable or disconnected statuses', () => {
+    const cache = new AccountStatusCache(1_000)
+    cache.set({ available: false, connected: false, email: null, planType: null, authMode: null, error: 'down' }, 0)
+    cache.set({ available: true, connected: false, email: null, planType: null, authMode: null }, 0)
+    expect(cache.get(1)).toBeNull()
+  })
+
+  it('drops the cached status when cleared', () => {
+    const cache = new AccountStatusCache(1_000)
+    cache.set(connected, 0)
+    cache.clear()
+    expect(cache.get(1)).toBeNull()
+  })
 })
 
 describe('Codex app-server integration', () => {

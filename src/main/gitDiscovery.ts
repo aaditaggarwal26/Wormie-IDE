@@ -18,8 +18,36 @@ const ignoredDirectories = new Set([
 const maxDepth = 5
 const maxDirectories = 2000
 const maxRepositories = 20
+const repositoryCacheTtlMs = 3_000
+
+export function createTtlCache<T>(
+  ttlMs: number,
+  now: () => number = Date.now
+): { get: (key: string) => T | undefined; set: (key: string, value: T) => void } {
+  const entries = new Map<string, { expiresAt: number; value: T }>()
+  return {
+    get(key) {
+      const entry = entries.get(key)
+      if (!entry) return undefined
+      if (entry.expiresAt <= now()) {
+        entries.delete(key)
+        return undefined
+      }
+      return entry.value
+    },
+    set(key, value) {
+      entries.set(key, { expiresAt: now() + ttlMs, value })
+    }
+  }
+}
+
+// ponytail: keys are workspace roots (one per session), so no eviction beyond expiry
+const repositoryCache = createTtlCache<string[]>(repositoryCacheTtlMs)
 
 export async function findGitRepositories(workspaceRoot: string): Promise<string[]> {
+  const cached = repositoryCache.get(workspaceRoot)
+  if (cached) return cached
+
   const repositories: string[] = []
   let visitedDirectories = 0
 
@@ -51,5 +79,6 @@ export async function findGitRepositories(workspaceRoot: string): Promise<string
   }
 
   await visit(workspaceRoot, 0)
+  repositoryCache.set(workspaceRoot, repositories)
   return repositories
 }

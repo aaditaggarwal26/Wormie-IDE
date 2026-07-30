@@ -2,11 +2,12 @@ import { randomUUID } from 'node:crypto'
 import { promises as fs } from 'node:fs'
 import path from 'node:path'
 import { z } from 'zod'
-import type { AssignmentAiActivity, AssignmentManifest } from '../../shared/contracts'
+import type { AssignmentAiActivity, AssignmentManifest, AssignmentProgress } from '../../shared/contracts'
 import { assignmentStorageKey, readProgress } from './progress'
 
 const maxActivityBytes = 2 * 1024 * 1024
 const maxEvents = 2_000
+const nearCapacityEvents = Math.floor(maxEvents * 0.9)
 const activityQueues = new Map<string, Promise<void>>()
 
 export const assignmentAiActivitySchema = z.discriminatedUnion('type', [
@@ -121,6 +122,19 @@ export async function readAiActivity(
   return parsed.data.events
 }
 
+export type AiActivityRecordability = {
+  allowed: boolean
+  warning?: string
+}
+
+export function canRecordAiActivity(status: AssignmentProgress['status'], eventCount: number): AiActivityRecordability {
+  if (status === 'submitted') return { allowed: false, warning: 'This assignment has already been submitted.' }
+  if (eventCount >= nearCapacityEvents) {
+    return { allowed: true, warning: 'AI activity evidence is close to its 2,000 event limit. The oldest events will be dropped to record new ones.' }
+  }
+  return { allowed: true }
+}
+
 export async function appendAiActivity(
   storageRoot: string,
   workspaceRoot: string,
@@ -141,8 +155,13 @@ export async function appendAiActivity(
     if (current.assignmentId !== manifest.id || current.assignmentRevision !== assignmentRevision || current.studentId !== progress.student.id) {
       throw new Error('AI activity evidence does not match the active student assignment.')
     }
-    if (current.events.length >= maxEvents) throw new Error('AI activity evidence reached its 2,000 event limit.')
     const event = assignmentAiActivitySchema.parse({ ...input, id: randomUUID(), occurredAt: new Date().toISOString() })
-    await writeActivity(filePath, { ...current, events: [...current.events, event] })
+    let events = [...current.events, event]
+    if (events.length > maxEvents) events = events.slice(events.length - maxEvents)
+    // ponytail: drops the oldest 10% per pass until the payload fits; track a dropped-event count if evidence audits need it
+    while (events.length > 1 && Buffer.byteLength(`${JSON.stringify({ ...current, events }, null, 2)}\n`) > maxActivityBytes) {
+      events = events.slice(Math.ceil(events.length / 10))
+    }
+    await writeActivity(filePath, { ...current, events })
   })
 }

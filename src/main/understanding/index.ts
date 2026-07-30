@@ -1,5 +1,5 @@
 import { randomUUID } from 'node:crypto'
-import { ipcMain } from 'electron'
+import { ipcMain, type IpcMainInvokeEvent, type WebContents } from 'electron'
 import type {
   ChangeInput,
   ChangeSignificanceResult,
@@ -19,13 +19,17 @@ import { sanitizeChangeContext } from './redaction'
 import { classifyChange } from './significance'
 import type { UnderstandingRepository } from './store'
 
+export type UnderstandingAiActivity = { sender: WebContents; runId: string }
+
 type UnderstandingAi = {
-  extractConcepts: (prompt: string) => Promise<ChangeConceptDraft>
-  generateQuiz: (prompt: string) => Promise<UnderstandingQuizDraft>
+  extractConcepts: (prompt: string, activity?: UnderstandingAiActivity) => Promise<ChangeConceptDraft>
+  generateQuiz: (prompt: string, activity?: UnderstandingAiActivity) => Promise<UnderstandingQuizDraft>
   gradeAnswer: (prompt: string) => Promise<SemanticGradeDraft>
   generateRemediation: (prompt: string) => Promise<RemediationDraft>
   modelIdentifier: () => string
 }
+
+const maxQuizContexts = 32
 
 export class UnderstandingController {
   readonly gates: UnderstandingGateService
@@ -40,9 +44,9 @@ export class UnderstandingController {
         const result = await this.ai.gradeAnswer(buildSemanticGradingPrompt(question, answer, this.quizContexts.get(question.id.split(':')[0]) ?? ''))
         return { correct: result.isCorrect, explanation: result.feedback, misconception: result.misconceptions.join(' ') || undefined }
       },
-      async (quiz, feedback) => {
+      async (quiz, feedback, priorMisconceptions) => {
         if (!this.ai) throw new Error('AI remediation is unavailable.')
-        const result = await this.ai.generateRemediation(buildRemediationPrompt(quiz, feedback, this.quizContexts.get(quiz.id) ?? ''))
+        const result = await this.ai.generateRemediation(buildRemediationPrompt(quiz, feedback, this.quizContexts.get(quiz.id) ?? '', priorMisconceptions))
         return result.lesson
       }
     )
@@ -59,7 +63,7 @@ export class UnderstandingController {
     }
   }
 
-  async prepare(change: ChangeInput, forceNew = false): Promise<ChangeUnderstandingPreparation> {
+  async prepare(change: ChangeInput, forceNew = false, activity?: UnderstandingAiActivity): Promise<ChangeUnderstandingPreparation> {
     const { fingerprint, significance } = this.analyze(change)
     if (!significance.quizRequired) return { changeId: change.id, fingerprint, significance, gate: null }
     const existing = this.gates.getStatus(change.id, fingerprint)
@@ -68,9 +72,9 @@ export class UnderstandingController {
 
     const safeChange = sanitizeChangeContext(change)
     if (safeChange.files.length === 0) throw new Error('No safe text diff is available for a grounded understanding check.')
-    const concepts = await this.ai.extractConcepts(buildConceptExtractionPrompt(safeChange, significance))
+    const concepts = await this.ai.extractConcepts(buildConceptExtractionPrompt(safeChange, significance), activity)
     const mastery = this.gates.getHistory().mastery as KnowledgeMastery[]
-    const draft = await this.ai.generateQuiz(buildQuizGenerationPrompt(safeChange, significance, concepts, this.gates.getSettings(), mastery))
+    const draft = await this.ai.generateQuiz(buildQuizGenerationPrompt(safeChange, significance, concepts, this.gates.getSettings(), mastery), activity)
     this.validateGrounding(draft, safeChange, significance)
 
     const quizId = randomUUID()
@@ -101,30 +105,58 @@ export class UnderstandingController {
       createdAt: new Date().toISOString(),
       updatedAt: new Date().toISOString()
     }
-    this.quizContexts.set(quizId, JSON.stringify(safeChange))
+    this.storeQuizContext(quizId, JSON.stringify(safeChange))
     return { changeId: change.id, fingerprint, significance, gate: this.gates.createGate(change, quiz, privateQuestions) }
   }
 
-  registerIpc(): void {
-    ipcMain.handle(IPC_CHANNELS.understandingGetSettings, () => this.gates.getSettings())
-    ipcMain.handle(IPC_CHANNELS.understandingSaveSettings, (_event, settings) => this.gates.setSettings(settings))
-    ipcMain.handle(IPC_CHANNELS.understandingGetHistory, () => this.gates.getHistory())
-    ipcMain.handle(IPC_CHANNELS.understandingGetGate, (_event, changeId: string, fingerprint?: string) => {
+  registerIpc(isTrustedSender: (event: IpcMainInvokeEvent) => boolean): void {
+    const assertTrusted = (event: IpcMainInvokeEvent) => {
+      if (!isTrustedSender(event)) throw new Error('Understanding access was denied for this window.')
+    }
+    ipcMain.handle(IPC_CHANNELS.understandingGetSettings, (event) => {
+      assertTrusted(event)
+      return this.gates.getSettings()
+    })
+    ipcMain.handle(IPC_CHANNELS.understandingSaveSettings, (event, settings) => {
+      assertTrusted(event)
+      return this.gates.setSettings(settings)
+    })
+    ipcMain.handle(IPC_CHANNELS.understandingGetHistory, (event) => {
+      assertTrusted(event)
+      return this.gates.getHistory()
+    })
+    ipcMain.handle(IPC_CHANNELS.understandingGetGate, (event, changeId: string, fingerprint?: string) => {
+      assertTrusted(event)
       if (typeof changeId !== 'string' || changeId.length > 200) throw new Error('Invalid change ID.')
       return this.gates.getStatus(changeId, typeof fingerprint === 'string' ? fingerprint : undefined)
     })
-    ipcMain.handle(IPC_CHANNELS.understandingSaveAnswers, (_event, quizId: string, answers: Record<string, UnderstandingAnswer>) => {
+    ipcMain.handle(IPC_CHANNELS.understandingSaveAnswers, (event, quizId: string, answers: Record<string, UnderstandingAnswer>) => {
+      assertTrusted(event)
       if (typeof quizId !== 'string' || quizId.length > 200 || !answers || typeof answers !== 'object') throw new Error('Invalid quiz draft.')
       return this.gates.saveAnswers(quizId, answers)
     })
-    ipcMain.handle(IPC_CHANNELS.understandingSubmit, (_event, submission) => {
+    ipcMain.handle(IPC_CHANNELS.understandingSubmit, async (event, submission) => {
+      assertTrusted(event)
       if (!submission || typeof submission.quizId !== 'string' || submission.quizId.length > 200 || !submission.answers || typeof submission.answers !== 'object') throw new Error('Invalid quiz submission.')
-      return this.gates.submit(submission)
+      const result = await this.gates.submit(submission)
+      if (result.passed) this.quizContexts.delete(submission.quizId)
+      return result
     })
-    ipcMain.handle(IPC_CHANNELS.understandingBypass, (_event, quizId: string, reason: string) => {
+    ipcMain.handle(IPC_CHANNELS.understandingBypass, (event, quizId: string, reason: string) => {
+      assertTrusted(event)
       if (typeof quizId !== 'string' || quizId.length > 200 || typeof reason !== 'string' || reason.length > 500) throw new Error('Invalid bypass request.')
-      return this.gates.bypass(quizId, reason)
+      const status = this.gates.bypass(quizId, reason)
+      this.quizContexts.delete(quizId)
+      return status
     })
+  }
+
+  private storeQuizContext(quizId: string, context: string): void {
+    if (this.quizContexts.size >= maxQuizContexts) {
+      const oldest = this.quizContexts.keys().next().value
+      if (oldest !== undefined) this.quizContexts.delete(oldest)
+    }
+    this.quizContexts.set(quizId, context)
   }
 
   private validateGrounding(draft: UnderstandingQuizDraft, change: ChangeInput, significance: ChangeSignificanceResult): void {

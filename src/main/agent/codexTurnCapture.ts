@@ -51,7 +51,8 @@ export class CodexTurnCapture {
 
   constructor(
     private readonly threadId: string,
-    private readonly onProtocolEvent?: (method: string, detail: string) => void
+    private readonly onProtocolEvent?: (method: string, detail: string) => void,
+    private readonly onDelta?: (text: string) => void
   ) {}
 
   accept(method: string, params: unknown): void {
@@ -77,6 +78,7 @@ export class CodexTurnCapture {
     if (method === 'item/agentMessage/delta') {
       if (typeof record.delta !== 'string') return
       this.deltaText.set(turnId, `${this.deltaText.get(turnId) ?? ''}${record.delta}`)
+      if (record.delta) this.onDelta?.(record.delta)
       this.onProtocolEvent?.(method, 'agentMessage')
       return
     }

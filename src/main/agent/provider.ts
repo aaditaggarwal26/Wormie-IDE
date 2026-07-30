@@ -1,6 +1,6 @@
 import { createOpenAICompatible } from '@ai-sdk/openai-compatible'
-import { ToolLoopAgent } from 'ai'
-import type { ZodType } from 'zod'
+import { defaultSettingsMiddleware, streamText, wrapLanguageModel, type LanguageModel } from 'ai'
+import { z, type ZodType } from 'zod'
 import type { AgentConfig } from '../../shared/contracts'
 import type { CodexAppServer } from './codexAppServer'
 
@@ -55,6 +55,50 @@ For action "update", edits are required and content must be omitted.`
 }`
 }
 
+export function isRetryableModelError(error: unknown): boolean {
+  if (!(error instanceof Error) || error.name === 'AbortError') return false
+  const statusCode = (error as Error & { statusCode?: unknown }).statusCode
+  return statusCode === 429 || (typeof statusCode === 'number' && statusCode >= 500 && statusCode < 600)
+}
+
+export function isStructuredOutputRejection(error: unknown): boolean {
+  if (!(error instanceof Error)) return false
+  const statusCode = (error as Error & { statusCode?: unknown }).statusCode
+  if (statusCode !== 400 && statusCode !== 422) return false
+  const responseBody = (error as Error & { responseBody?: unknown }).responseBody
+  return /response_format|json_schema|structured output/i.test(`${error.message} ${typeof responseBody === 'string' ? responseBody : ''}`)
+}
+
+function abortableDelay(ms: number, signal: AbortSignal): Promise<void> {
+  return new Promise((resolve, reject) => {
+    const abort = () => {
+      clearTimeout(timer)
+      reject(new DOMException('The AI request was cancelled.', 'AbortError'))
+    }
+    const timer = setTimeout(() => {
+      signal.removeEventListener('abort', abort)
+      resolve()
+    }, ms)
+    signal.addEventListener('abort', abort, { once: true })
+  })
+}
+
+export async function retryWithJitter<T>(
+  operation: () => Promise<T>,
+  signal: AbortSignal,
+  maxRetries = 2,
+  delayFor: (attempt: number) => number = (attempt) => 2 ** attempt * 500 + Math.floor(Math.random() * 500)
+): Promise<T> {
+  for (let attempt = 0; ; attempt += 1) {
+    try {
+      return await operation()
+    } catch (error) {
+      if (signal.aborted || attempt >= maxRetries || !isRetryableModelError(error)) throw error
+      await abortableDelay(delayFor(attempt), signal)
+    }
+  }
+}
+
 export class ModelGateway {
   constructor(
     private readonly config: AgentConfig,
@@ -67,7 +111,8 @@ export class ModelGateway {
     prompt: string,
     schema: ZodType<T>,
     signal: AbortSignal,
-    onProtocolEvent?: (method: string, detail: string) => void
+    onProtocolEvent?: (method: string, detail: string) => void,
+    onDelta?: (text: string, reset?: boolean) => void
   ): Promise<T> {
     if (this.config.provider === 'codex-account') {
       return this.codexRuntime.generateStructured(
@@ -75,7 +120,8 @@ export class ModelGateway {
         schema,
         this.config.model,
         signal,
-        onProtocolEvent
+        onProtocolEvent,
+        onDelta
       )
     }
     if (!this.apiKey && !isLoopbackUrl(this.config.baseUrl)) {
@@ -85,24 +131,77 @@ export class ModelGateway {
     const provider = createOpenAICompatible({
       name: 'wormie-provider',
       apiKey: this.apiKey ?? undefined,
-      baseURL: this.config.baseUrl
+      baseURL: this.config.baseUrl,
+      supportsStructuredOutputs: true
     })
-    const agent = new ToolLoopAgent({
+    const structuredModel = wrapLanguageModel({
       model: provider(this.config.model),
-      instructions: baseInstructions,
-      maxOutputTokens: kind === 'proposal' ? 32_000 : kind === 'understanding-quiz' ? 12_000 : 8_000
+      middleware: defaultSettingsMiddleware({
+        settings: { responseFormat: { type: 'json', schema: z.toJSONSchema(schema), name: 'response' } }
+      })
     })
+    const maxOutputTokens = kind === 'proposal' ? 32_000 : kind === 'understanding-quiz' ? 12_000 : 8_000
     const requestedPrompt = `${prompt}\n\nReturn exactly this JSON shape:\n${schemaSummary(kind)}`
 
-    const first = await agent.generate({ prompt: requestedPrompt, abortSignal: signal })
-    const parsed = schema.safeParse(extractJson(first.text))
+    // Shared across the structured attempt and its plain-prompt fallback so a re-stream
+    // marks its first delta as a reset instead of appending to the renderer's buffer.
+    const streamState = { streamed: false }
+    let firstText: string
+    try {
+      firstText = await this.streamCompletion(structuredModel, requestedPrompt, maxOutputTokens, signal, onDelta, streamState)
+    } catch (error) {
+      if (!isStructuredOutputRejection(error)) throw error
+      firstText = await this.streamCompletion(provider(this.config.model), requestedPrompt, maxOutputTokens, signal, onDelta, streamState)
+    }
+    const parsed = schema.safeParse(extractJson(firstText))
     if (parsed.success) return parsed.data
 
-    const repair = await agent.generate({
-      prompt: `Repair the following invalid ${kind} JSON so it matches the required shape. Preserve its meaning, return JSON only.\n\nRequired shape:\n${schemaSummary(kind)}\n\nInvalid output:\n${first.text.slice(0, 80_000)}`,
-      abortSignal: signal
-    })
-    return schema.parse(extractJson(repair.text))
+    const repairText = await this.streamCompletion(
+      provider(this.config.model),
+      `Repair the following invalid ${kind} JSON so it matches the required shape. Preserve its meaning, return JSON only.\n\nRequired shape:\n${schemaSummary(kind)}\n\nInvalid output:\n${firstText.slice(0, 80_000)}`,
+      maxOutputTokens,
+      signal
+    )
+    return schema.parse(extractJson(repairText))
+  }
+
+  private streamCompletion(
+    model: LanguageModel,
+    prompt: string,
+    maxOutputTokens: number,
+    signal: AbortSignal,
+    onDelta?: (text: string, reset?: boolean) => void,
+    streamState: { streamed: boolean } = { streamed: false }
+  ): Promise<string> {
+    return retryWithJitter(async () => {
+      const result = streamText({
+        model,
+        system: baseInstructions,
+        prompt,
+        abortSignal: signal,
+        maxOutputTokens,
+        maxRetries: 0,
+        onError: () => undefined
+      })
+      let text = ''
+      let attemptStreamed = false
+      for await (const part of result.fullStream) {
+        if (part.type === 'text-delta') {
+          text += part.text
+          if (part.text) {
+            // A retried attempt restarts the text; tell the renderer to reset its buffer.
+            onDelta?.(part.text, streamState.streamed && !attemptStreamed)
+            attemptStreamed = true
+            streamState.streamed = true
+          }
+        } else if (part.type === 'error') {
+          throw part.error
+        } else if (part.type === 'abort') {
+          throw new DOMException('The AI request was cancelled.', 'AbortError')
+        }
+      }
+      return text
+    }, signal)
   }
 }
 

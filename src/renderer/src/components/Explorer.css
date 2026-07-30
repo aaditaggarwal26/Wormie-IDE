@@ -1,0 +1,64 @@
+.explorer-menu {
+  position: fixed;
+  z-index: 60;
+  display: flex;
+  flex-direction: column;
+  min-width: 172px;
+  padding: 5px;
+  border: 1px solid var(--line-bright);
+  border-radius: var(--r-lg);
+  background: var(--surface-raised);
+  box-shadow: var(--shadow-overlay);
+}
+
+.explorer-menu button {
+  display: flex;
+  gap: 8px;
+  align-items: center;
+  width: 100%;
+  height: 28px;
+  padding: 0 9px;
+  border: 0;
+  border-radius: var(--r-sm);
+  color: var(--text);
+  background: transparent;
+  font-size: 12px;
+  text-align: left;
+  cursor: default;
+}
+
+.explorer-menu button svg {
+  flex: 0 0 auto;
+  color: var(--muted);
+}
+
+.explorer-menu button:hover:not(:disabled),
+.explorer-menu button:focus-visible {
+  color: var(--text-bright);
+  background: var(--accent-surface);
+}
+
+.explorer-menu button:hover:not(:disabled) svg,
+.explorer-menu button:focus-visible svg {
+  color: var(--acid);
+}
+
+.explorer-menu button:disabled {
+  color: var(--faint);
+}
+
+.explorer-menu button:last-child {
+  margin-top: 5px;
+  border-top: 1px solid var(--line-soft);
+  border-top-left-radius: 0;
+  border-top-right-radius: 0;
+}
+
+.tree-row.tree-more {
+  color: var(--acid-dim);
+  font-size: 11px;
+}
+
+.tree-row.tree-more:hover {
+  color: var(--acid);
+}

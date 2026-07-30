@@ -2,6 +2,7 @@ import { createHash, randomUUID } from 'node:crypto'
 import { promises as fs } from 'node:fs'
 import path from 'node:path'
 import { app, clipboard, dialog, ipcMain, type IpcMainInvokeEvent } from 'electron'
+import Store from 'electron-store'
 import { createClient } from '@supabase/supabase-js'
 import { z } from 'zod'
 import {
@@ -15,13 +16,15 @@ import {
   type WorkspaceSnapshot
 } from '../../shared/contracts'
 import { createAssignmentPackage, importAssignmentPackage } from '../assignments/package'
+import { isStudentWorkspaceRoot } from '../assignments/studentWorkspace'
 import { assignmentBucket, supabasePublishableKey, supabaseUrl } from './config'
 import { inviteCodeFrom } from './invite'
 import { SecureAuthStorage } from './secureAuthStorage'
 
 const maxCloudPackageBytes = 40 * 1024 * 1024
+const emailSchema = z.email().max(320).transform((value) => value.trim().toLowerCase())
 const credentialsSchema = z.object({
-  email: z.email().max(320).transform((value) => value.trim().toLowerCase()),
+  email: emailSchema,
   password: z.string().min(8).max(128)
 }).strict()
 const createClassroomSchema = z.object({
@@ -53,7 +56,14 @@ function cleanError(error: unknown, fallback: string): Error {
   return new Error(fallback)
 }
 
-function authError(error: unknown, action: 'sign-in' | 'sign-up'): Error {
+const authErrorFallbacks = {
+  'sign-in': 'Could not sign in.',
+  'sign-up': 'Could not create your account.',
+  'reset-password': 'Could not send the password reset email.',
+  'resend-confirmation': 'Could not resend the confirmation email.'
+} as const
+
+function authError(error: unknown, action: keyof typeof authErrorFallbacks): Error {
   const code = error && typeof error === 'object' && 'code' in error && typeof error.code === 'string' ? error.code : null
   if (code === 'invalid_credentials') {
     return new Error("We couldn't sign you in. Check your email and password, or create an account first.")
@@ -73,7 +83,7 @@ function authError(error: unknown, action: 'sign-in' | 'sign-up'): Error {
   if (code === 'signup_disabled') {
     return new Error('New account creation is currently unavailable.')
   }
-  return cleanError(error, action === 'sign-in' ? 'Could not sign in.' : 'Could not create your account.')
+  return cleanError(error, authErrorFallbacks[action])
 }
 
 function authState(user: { id: string; email?: string | null } | null, emailConfirmationRequired = false): CloudAuthState {
@@ -102,19 +112,25 @@ export function registerCloudHandlers(
       storage: new SecureAuthStorage()
     }
   })
+  const preferences = new Store<{ offline?: boolean }>({ name: 'cloud-preferences' })
 
   function assertTrusted(event: IpcMainInvokeEvent): void {
     if (!isTrustedSender(event)) throw new Error('Cloud access was denied for this window.')
   }
 
+  function isOffline(): boolean {
+    return preferences.get('offline') === true
+  }
+
   async function requireUser(): Promise<{ id: string; email: string }> {
+    if (isOffline()) throw new Error('Classrooms are unavailable in offline mode. Sign in to use them again.')
     const { data, error } = await client.auth.getUser()
     if (error || !data.user?.email) throw new Error('Sign in to use classrooms.')
     return { id: data.user.id, email: data.user.email }
   }
 
-  async function listClassrooms(): Promise<Classroom[]> {
-    const currentUser = await requireUser()
+  async function listClassrooms(user?: { id: string; email: string }): Promise<Classroom[]> {
+    const currentUser = user ?? await requireUser()
     const [classroomsResult, membersResult, invitesResult, assignmentsResult] = await Promise.all([
       client.from('classrooms').select('id,name,description,owner_id,created_at').order('created_at'),
       client.from('classroom_members').select('classroom_id,user_id,role,joined_at'),
@@ -181,6 +197,7 @@ export function registerCloudHandlers(
 
   ipcMain.handle(IPC_CHANNELS.cloudGetAuth, async (event): Promise<CloudAuthState> => {
     assertTrusted(event)
+    if (isOffline()) return { user: null, offline: true }
     const { data, error } = await client.auth.getSession()
     if (error) throw cleanError(error, 'Could not restore your account session.')
     return authState(data.session?.user ?? null)
@@ -200,6 +217,7 @@ export function registerCloudHandlers(
       options: { data: { display_name: credentials.email.split('@')[0] } }
     })
     if (error) throw authError(error, 'sign-up')
+    if (data.session?.user) preferences.delete('offline')
     return authState(data.session?.user ?? null, Boolean(data.user && !data.session))
   })
 
@@ -208,7 +226,37 @@ export function registerCloudHandlers(
     const credentials = credentialsSchema.parse(input)
     const { data, error } = await client.auth.signInWithPassword(credentials)
     if (error) throw authError(error, 'sign-in')
+    preferences.delete('offline')
     return authState(data.user)
+  })
+
+  ipcMain.handle(IPC_CHANNELS.cloudResetPassword, async (event, input: string): Promise<void> => {
+    assertTrusted(event)
+    const email = emailSchema.parse(input)
+    const { error } = await client.auth.resetPasswordForEmail(email)
+    if (error) throw authError(error, 'reset-password')
+  })
+
+  ipcMain.handle(IPC_CHANNELS.cloudResendConfirmation, async (event, input: string): Promise<void> => {
+    assertTrusted(event)
+    const email = emailSchema.parse(input)
+    const { error } = await client.auth.resend({ type: 'signup', email })
+    if (error) throw authError(error, 'resend-confirmation')
+  })
+
+  ipcMain.handle(IPC_CHANNELS.cloudSetOffline, async (event, enabled: boolean): Promise<CloudAuthState> => {
+    assertTrusted(event)
+    if (typeof enabled !== 'boolean') throw new Error('The offline mode request is invalid.')
+    if (enabled) {
+      preferences.set('offline', true)
+      return { user: null, offline: true }
+    }
+    // Restore the session before clearing the preference, so a failed attempt (e.g. no
+    // network) leaves the app in offline mode on the next launch instead of half-signed-out.
+    const { data, error } = await client.auth.getSession()
+    if (error) throw cleanError(error, 'Could not restore your account session.')
+    preferences.delete('offline')
+    return authState(data.session?.user ?? null)
   })
 
   ipcMain.handle(IPC_CHANNELS.cloudSignOut, async (event): Promise<void> => {
@@ -225,30 +273,30 @@ export function registerCloudHandlers(
   ipcMain.handle(IPC_CHANNELS.cloudCreateClassroom, async (event, input: ClassroomCreateRequest): Promise<Classroom[]> => {
     assertTrusted(event)
     const request = createClassroomSchema.parse(input)
-    await requireUser()
+    const user = await requireUser()
     const { error } = await client.rpc('create_classroom', {
       classroom_name: request.name,
       classroom_description: request.description
     })
     if (error) throw cleanError(error, 'Could not create the classroom.')
-    return listClassrooms()
+    return listClassrooms(user)
   })
 
   ipcMain.handle(IPC_CHANNELS.cloudJoinClassroom, async (event, invite: string): Promise<Classroom[]> => {
     assertTrusted(event)
-    await requireUser()
+    const user = await requireUser()
     const { error } = await client.rpc('join_classroom', { invite_code: inviteCodeFrom(invite) })
     if (error) throw cleanError(error, 'Could not join the classroom.')
-    return listClassrooms()
+    return listClassrooms(user)
   })
 
   ipcMain.handle(IPC_CHANNELS.cloudRotateInvite, async (event, classroomId: string): Promise<Classroom[]> => {
     assertTrusted(event)
     const id = z.uuid().parse(classroomId)
-    await requireUser()
+    const user = await requireUser()
     const { error } = await client.rpc('rotate_classroom_invite', { target_classroom_id: id })
     if (error) throw cleanError(error, 'Could not replace the classroom invitation.')
-    return listClassrooms()
+    return listClassrooms(user)
   })
 
   ipcMain.handle(IPC_CHANNELS.cloudCopyInvite, (event, inviteLink: string): void => {
@@ -262,6 +310,7 @@ export function registerCloudHandlers(
     const request = publishSchema.parse(input)
     const activeRoot = getWorkspaceRoot()
     if (!activeRoot || !samePath(activeRoot, request.workspaceRoot)) throw new Error('The active workspace changed. Open the assignment again before publishing.')
+    if (await isStudentWorkspaceRoot(activeRoot)) throw new Error('Student assignment copies cannot be published as classroom assignments.')
     const user = await requireUser()
     const assignmentPackage = await createAssignmentPackage(activeRoot)
     const cloudAssignmentId = randomUUID()
@@ -291,7 +340,7 @@ export function registerCloudHandlers(
       await client.storage.from(assignmentBucket).remove([packagePath])
       throw cleanError(insert.error, 'Could not publish the assignment.')
     }
-    return listClassrooms()
+    return listClassrooms(user)
   })
 
   ipcMain.handle(IPC_CHANNELS.cloudOpenAssignment, async (event, assignmentId: string): Promise<ClassroomOpenAssignmentResult | null> => {

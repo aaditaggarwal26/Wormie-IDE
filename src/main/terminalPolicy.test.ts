@@ -36,6 +36,16 @@ describe('terminal AI command policy', () => {
     expect(guard.filter('\u007fi\r').blocked).toEqual(['gemini'])
   })
 
+  it('blocks tab-completed AI CLI prefixes and keeps tabs as word boundaries', () => {
+    const guard = new TerminalCommandGuard()
+    guard.filter('clau\t')
+    expect(guard.filter('\r').blocked).toEqual(['claude'])
+    expect(guard.filter('npx clau\t\r').blocked).toEqual(['claude'])
+    expect(guard.filter('MODE=test\tcodex\r').blocked).toEqual(['codex'])
+    expect(guard.filter('ls src\t\r').blocked).toEqual([])
+    expect(guard.filter('\t\r').blocked).toEqual([])
+  })
+
   it('blocks prefixed commands and environment assignments', () => {
     expect(blockedAiCommand('env MODE=test codex')).toBe('codex')
     expect(blockedAiCommand('start "" claude')).toBe('claude')

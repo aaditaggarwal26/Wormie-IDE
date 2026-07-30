@@ -61,6 +61,27 @@ type TurnStartResponse = {
 const require = createRequire(import.meta.url)
 const requestTimeoutMs = 30_000
 const loginTimeoutMs = 5 * 60_000
+const accountStatusTtlMs = 5 * 60_000
+
+export class AccountStatusCache {
+  private entry: { status: CodexAccountStatus; expiresAt: number } | null = null
+
+  constructor(private readonly ttlMs: number) {}
+
+  get(now = Date.now()): CodexAccountStatus | null {
+    if (!this.entry || now >= this.entry.expiresAt) return null
+    return this.entry.status
+  }
+
+  set(status: CodexAccountStatus, now = Date.now()): void {
+    if (!status.available || !status.connected) return
+    this.entry = { status, expiresAt: now + this.ttlMs }
+  }
+
+  clear(): void {
+    this.entry = null
+  }
+}
 
 export const restrictedThreadConfig = {
   web_search: 'disabled',
@@ -148,6 +169,7 @@ export class CodexAppServer {
   private readonly pendingRequests = new Map<JsonRpcId, PendingRequest>()
   private readonly listeners = new Map<string, Set<NotificationListener>>()
   private readonly runtimeExitListeners = new Set<(error: Error) => void>()
+  private readonly accountCache = new AccountStatusCache(accountStatusTtlMs)
   private stderrTail: string[] = []
 
   constructor(private readonly codexHome: string) {}
@@ -156,19 +178,19 @@ export class CodexAppServer {
     try {
       await this.ensureStarted()
       const response = await this.request<AccountReadResponse>('account/read', { refreshToken: false })
-      if (!response.account) {
-        return { available: true, connected: false, email: null, planType: null, authMode: null }
-      }
-      if (response.account.type === 'chatgpt') {
-        return {
-          available: true,
-          connected: true,
-          email: response.account.email,
-          planType: response.account.planType,
-          authMode: 'chatgpt'
-        }
-      }
-      return { available: true, connected: true, email: null, planType: null, authMode: 'apiKey' }
+      const status: CodexAccountStatus = !response.account
+        ? { available: true, connected: false, email: null, planType: null, authMode: null }
+        : response.account.type === 'chatgpt'
+          ? {
+              available: true,
+              connected: true,
+              email: response.account.email,
+              planType: response.account.planType,
+              authMode: 'chatgpt'
+            }
+          : { available: true, connected: true, email: null, planType: null, authMode: 'apiKey' }
+      this.accountCache.set(status)
+      return status
     } catch (error) {
       return {
         available: false,
@@ -182,6 +204,7 @@ export class CodexAppServer {
   }
 
   async connectChatGpt(openExternal: (url: string) => Promise<void>): Promise<CodexAccountStatus> {
+    this.accountCache.clear()
     await this.ensureStarted()
     const existing = await this.getAccountStatus()
     if (existing.connected && existing.authMode === 'chatgpt') return existing
@@ -223,10 +246,11 @@ export class CodexAppServer {
     schema: ZodType<T>,
     model: string,
     signal: AbortSignal,
-    onProtocolEvent?: (method: string, detail: string) => void
+    onProtocolEvent?: (method: string, detail: string) => void,
+    onDelta?: (text: string) => void
   ): Promise<T> {
     await this.ensureStarted()
-    const account = await this.getAccountStatus()
+    const account = this.accountCache.get() ?? await this.getAccountStatus()
     if (!account.connected || account.authMode !== 'chatgpt') {
       throw new Error('Connect a ChatGPT Codex account in Settings before starting the tutor.')
     }
@@ -247,7 +271,7 @@ export class CodexAppServer {
       config: restrictedThreadConfig
     })
 
-    const capture = new CodexTurnCapture(thread.thread.id, onProtocolEvent)
+    const capture = new CodexTurnCapture(thread.thread.id, onProtocolEvent, onDelta)
     const methods = ['item/started', 'item/completed', 'item/agentMessage/delta', 'turn/completed']
     const unsubscribers = methods.map((method) => this.subscribeNotification(method, (params) => capture.accept(method, params)))
     let turn: TurnStartResponse | null = null
@@ -282,6 +306,7 @@ export class CodexAppServer {
     const child = this.process
     this.process = null
     this.startPromise = null
+    this.accountCache.clear()
     this.rejectPending(new Error('The Codex runtime stopped.'))
     if (!child || child.exitCode !== null) return Promise.resolve()
 
@@ -480,6 +505,7 @@ export class CodexAppServer {
     if (this.process !== child) return
     this.process = null
     this.startPromise = null
+    this.accountCache.clear()
     const cleaned = cleanProtocolError(error)
     this.rejectPending(cleaned)
     for (const reject of this.runtimeExitListeners) reject(cleaned)

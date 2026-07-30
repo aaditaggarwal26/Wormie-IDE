@@ -1,19 +1,28 @@
 import { contextBridge, ipcRenderer, type IpcRendererEvent } from 'electron'
-import { IPC_CHANNELS, type AgentActivityEvent, type DesktopApi, type TerminalData, type TerminalExit } from '../shared/contracts'
+import { IPC_CHANNELS, type AgentActivityEvent, type AgentStreamDelta, type DesktopApi, type TerminalData, type TerminalExit } from '../shared/contracts'
 
 const desktopApi: DesktopApi = {
   platform: process.platform,
   openWorkspace: () => ipcRenderer.invoke(IPC_CHANNELS.openWorkspace),
+  cloneRepository: (remoteUrl) => ipcRenderer.invoke(IPC_CHANNELS.cloneRepository, remoteUrl),
   restoreWorkspace: () => ipcRenderer.invoke(IPC_CHANNELS.restoreWorkspace),
   refreshWorkspace: () => ipcRenderer.invoke(IPC_CHANNELS.refreshWorkspace),
   readFile: (filePath) => ipcRenderer.invoke(IPC_CHANNELS.readFile, filePath),
-  writeFile: (filePath, content) => ipcRenderer.invoke(IPC_CHANNELS.writeFile, filePath, content),
+  writeFile: (filePath, content, expectedHash) =>
+    ipcRenderer.invoke(IPC_CHANNELS.writeFile, filePath, content, expectedHash),
   createEntry: (parentPath, name, type) => ipcRenderer.invoke(IPC_CHANNELS.createEntry, parentPath, name, type),
   renameEntry: (entryPath, name) => ipcRenderer.invoke(IPC_CHANNELS.renameEntry, entryPath, name),
   deleteEntry: (entryPath) => ipcRenderer.invoke(IPC_CHANNELS.deleteEntry, entryPath),
   searchWorkspace: (query) => ipcRenderer.invoke(IPC_CHANNELS.searchWorkspace, query),
+  replaceInWorkspace: (request) => ipcRenderer.invoke(IPC_CHANNELS.workspaceReplace, request),
+  getRecentWorkspaces: () => ipcRenderer.invoke(IPC_CHANNELS.workspaceRecents),
+  openWorkspacePath: (workspacePath) => ipcRenderer.invoke(IPC_CHANNELS.workspaceOpenPath, workspacePath),
   getGitStatus: () => ipcRenderer.invoke(IPC_CHANNELS.gitStatus),
   trustGitRepository: (repositoryRoot) => ipcRenderer.invoke(IPC_CHANNELS.gitTrustRepository, repositoryRoot),
+  stageGitFiles: (request) => ipcRenderer.invoke(IPC_CHANNELS.gitStage, request),
+  unstageGitFiles: (request) => ipcRenderer.invoke(IPC_CHANNELS.gitUnstage, request),
+  discardGitFiles: (request) => ipcRenderer.invoke(IPC_CHANNELS.gitDiscard, request),
+  getGitDiff: (request) => ipcRenderer.invoke(IPC_CHANNELS.gitDiff, request),
   startTerminal: (request) => ipcRenderer.invoke(IPC_CHANNELS.terminalStart, request),
   writeTerminal: (sessionId, data) => ipcRenderer.send(IPC_CHANNELS.terminalWrite, { sessionId, data }),
   resizeTerminal: (sessionId, columns, rows) => ipcRenderer.send(IPC_CHANNELS.terminalResize, { sessionId, columns, rows }),
@@ -55,7 +64,12 @@ const desktopApi: DesktopApi = {
     ipcRenderer.on(IPC_CHANNELS.agentActivity, listener)
     return () => ipcRenderer.removeListener(IPC_CHANNELS.agentActivity, listener)
   },
-  cancelAgent: () => ipcRenderer.send(IPC_CHANNELS.agentCancel),
+  onAgentStreamDelta: (callback) => {
+    const listener = (_event: IpcRendererEvent, delta: AgentStreamDelta) => callback(delta)
+    ipcRenderer.on(IPC_CHANNELS.agentStreamDelta, listener)
+    return () => ipcRenderer.removeListener(IPC_CHANNELS.agentStreamDelta, listener)
+  },
+  cancelAgent: (runId) => ipcRenderer.send(IPC_CHANNELS.agentCancel, runId),
   getAssignment: (workspaceRoot) => ipcRenderer.invoke(IPC_CHANNELS.assignmentGet, workspaceRoot),
   saveAssignment: (request) => ipcRenderer.invoke(IPC_CHANNELS.assignmentSave, request),
   revealAssignment: () => ipcRenderer.invoke(IPC_CHANNELS.assignmentReveal),
@@ -78,6 +92,9 @@ const desktopApi: DesktopApi = {
   signUp: (credentials) => ipcRenderer.invoke(IPC_CHANNELS.cloudSignUp, credentials),
   signIn: (credentials) => ipcRenderer.invoke(IPC_CHANNELS.cloudSignIn, credentials),
   signOut: () => ipcRenderer.invoke(IPC_CHANNELS.cloudSignOut),
+  resetPassword: (email) => ipcRenderer.invoke(IPC_CHANNELS.cloudResetPassword, email),
+  resendConfirmation: (email) => ipcRenderer.invoke(IPC_CHANNELS.cloudResendConfirmation, email),
+  setCloudOffline: (enabled) => ipcRenderer.invoke(IPC_CHANNELS.cloudSetOffline, enabled),
   listClassrooms: () => ipcRenderer.invoke(IPC_CHANNELS.cloudListClassrooms),
   createClassroom: (request) => ipcRenderer.invoke(IPC_CHANNELS.cloudCreateClassroom, request),
   joinClassroom: (invite) => ipcRenderer.invoke(IPC_CHANNELS.cloudJoinClassroom, invite),

@@ -1,3 +1,4 @@
+import { useEffect, useRef } from 'react'
 import {
   CheckCircle2,
   Circle,
@@ -8,7 +9,8 @@ import {
   XCircle
 } from 'lucide-react'
 import type { AgentActivityEvent, AgentActivityFile } from '@shared/contracts'
-import type { AgentActivityViewState } from './agentActivityModel'
+import { streamOperationLabel, type AgentActivityViewState } from './agentActivityModel'
+import './AgentActivity.css'
 
 type AgentActivityProps = {
   state: AgentActivityViewState | null
@@ -51,6 +53,27 @@ function FileGroup({
   )
 }
 
+function StreamView({ operation, text }: { operation: string; text: string }): React.JSX.Element {
+  const scrollRef = useRef<HTMLPreElement>(null)
+
+  useEffect(() => {
+    const element = scrollRef.current
+    if (!element) return
+    const nearBottom = element.scrollHeight - element.scrollTop - element.clientHeight < 48
+    if (nearBottom) element.scrollTop = element.scrollHeight
+  }, [text])
+
+  return (
+    <div className="activity-stream">
+      <div className="activity-stream-title">
+        <LoaderCircle className="spin" size={11} />
+        <span>{streamOperationLabel(operation)}</span>
+      </div>
+      <pre aria-label="Live model output" ref={scrollRef} tabIndex={0}>{text}</pre>
+    </div>
+  )
+}
+
 export function AgentActivity({ state, canOpenProposed, onOpenProposedFile, onOpenAppliedFile }: AgentActivityProps): React.JSX.Element {
   const latest = state?.phases.at(-1)
   return (
@@ -71,6 +94,7 @@ export function AgentActivity({ state, canOpenProposed, onOpenProposedFile, onOp
           ))}
         </ol>
       )}
+      {state?.stream && <StreamView operation={state.stream.operation} text={state.stream.text} />}
       <FileGroup
         disabled={!canOpenProposed}
         files={state?.files.proposal ?? []}

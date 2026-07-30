@@ -150,6 +150,14 @@ export async function readAssignmentSubmission(
   } finally {
     await handle.close()
   }
+  return validateAssignmentSubmission(raw, manifest, assignmentRevision)
+}
+
+export function validateAssignmentSubmission(
+  raw: unknown,
+  manifest: AssignmentManifest,
+  assignmentRevision: string
+): AssignmentSubmission {
   const parsed = assignmentSubmissionSchema.safeParse(raw)
   if (!parsed.success) throw new Error(`The submission is invalid: ${parsed.error.issues[0]?.message ?? 'Unknown validation error.'}`)
   const submission = parsed.data

@@ -21,6 +21,7 @@ type SemanticGrader = (
   answer: UnderstandingAnswer
 ) => Promise<{ correct: boolean; explanation: string; misconception?: string }>
 type RemediationGenerator = (quiz: UnderstandingQuiz, feedback: UnderstandingQuestionFeedback[], priorMisconceptions: string[]) => Promise<string>
+type MasteryRecorder = { recordAssessment: (input: import('../mastery/service').AssessmentEvidenceInput) => unknown }
 
 const maxAttemptsPerGate = 3
 
@@ -45,7 +46,8 @@ export class UnderstandingGateService {
   constructor(
     private readonly repository: UnderstandingRepository,
     private readonly semanticGrader?: SemanticGrader,
-    private readonly remediationGenerator?: RemediationGenerator
+    private readonly remediationGenerator?: RemediationGenerator,
+    private readonly mastery?: MasteryRecorder
   ) {}
 
   getSettings() { return this.repository.read().settings }
@@ -159,6 +161,24 @@ export class UnderstandingGateService {
       weakConceptIds,
       remediation
     }
+    this.mastery?.recordAssessment({
+      source: 'change_understanding',
+      assessmentId: gate.quiz.id,
+      sessionId: gate.quiz.changeId,
+      attempt,
+      answers: gate.privateQuestions.map((question) => {
+        const item = feedback.find((entry) => entry.questionId === question.id)
+        return {
+          questionId: question.id,
+          conceptId: question.conceptId,
+          score: item?.correct ? 1 : 0,
+          difficulty: question.difficulty,
+          format: question.type,
+          ...(item?.misconception ? { misconceptionSummary: item.misconception, correctiveExplanation: item.explanation } : {}),
+          ...(Boolean(item?.misconception) && question.difficulty === 'hard' && gate.quiz.significance.level === 'critical' ? { criticalMisconception: true } : {})
+        }
+      })
+    })
     const now = new Date().toISOString()
     this.repository.update((value) => {
       const mastery = { ...value.mastery }

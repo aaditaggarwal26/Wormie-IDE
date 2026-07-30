@@ -36,7 +36,10 @@ export class UnderstandingController {
   private ai: UnderstandingAi | null = null
   private readonly quizContexts = new Map<string, string>()
 
-  constructor(readonly repository: UnderstandingRepository) {
+  constructor(
+    readonly repository: UnderstandingRepository,
+    private readonly mastery?: import('../mastery/service').MasteryService
+  ) {
     this.gates = new UnderstandingGateService(
       repository,
       async (question, answer) => {
@@ -48,7 +51,8 @@ export class UnderstandingController {
         if (!this.ai) throw new Error('AI remediation is unavailable.')
         const result = await this.ai.generateRemediation(buildRemediationPrompt(quiz, feedback, this.quizContexts.get(quiz.id) ?? '', priorMisconceptions))
         return result.lesson
-      }
+      },
+      this.mastery
     )
   }
 

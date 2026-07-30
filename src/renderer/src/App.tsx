@@ -1,22 +1,26 @@
 import { useCallback, useEffect, useMemo, useRef, useState, type CSSProperties } from 'react'
 import { useMutation } from '@tanstack/react-query'
 import { AnimatePresence } from 'framer-motion'
-import { BookOpenText, CloudOff, GraduationCap, Search, Settings2 } from 'lucide-react'
+import { ArrowLeft, Code2, CloudOff, Search, Settings2 } from 'lucide-react'
 import { ActivityRail } from '@/components/ActivityRail'
 import { AuthScreen } from '@/components/AuthScreen'
 import { AssignmentPanel } from '@/components/AssignmentPanel'
 import { AssignmentStudio } from '@/components/AssignmentStudio'
 import { BottomPanel } from '@/components/BottomPanel'
-import { ClassroomPanel } from '@/components/ClassroomPanel'
+import { BrandLogo } from '@/components/BrandLogo'
+import { ClassroomPortal } from '@/components/ClassroomPortal'
 import { CommandPalette, type PaletteCommand } from '@/components/CommandPalette'
 import { EditorPane } from '@/components/EditorPane'
 import { Explorer } from '@/components/Explorer'
-import { KnowledgePanel } from '@/components/KnowledgePanel'
+import { KnowledgeProfile } from '@/components/KnowledgeProfile'
 import { PanelResizeHandle } from '@/components/PanelResizeHandle'
 import { SearchPanel } from '@/components/SearchPanel'
 import { SourceControlPanel } from '@/components/SourceControlPanel'
 import { TutorPane } from '@/components/TutorPane'
 import { UnderstandingSettings } from '@/components/UnderstandingSettings'
+import { WormieLauncher } from '@/components/WormieLauncher'
+import { isCurrentClassroomRequest } from '@/classrooms/classroomRequestGuard'
+import { shouldRetainDraftWorkspace, useApplicationNavigation } from '@/navigation/applicationMode'
 import { useWorkbench } from '@/store/workbench'
 import type {
   AgentConfig,
@@ -29,6 +33,10 @@ import type {
   AssignmentTaskProgressUpdate,
   AssignmentWorkspaceState,
   Classroom,
+  ClassroomAiAnalyticsSnapshot,
+  ClassroomAssignmentProgressSnapshot,
+  ClassroomMasterySnapshot,
+  ClassroomUpdateRequest,
   CloudAuthCredentials,
   CloudAuthState,
   CodexAccountStatus,
@@ -150,6 +158,26 @@ export default function App(): React.JSX.Element {
   const setActivity = useWorkbench((state) => state.setActivity)
   const setBottomView = useWorkbench((state) => state.setBottomView)
   const addOutput = useWorkbench((state) => state.addOutput)
+  const clearWorkspace = useWorkbench((state) => state.clearWorkspace)
+
+  const applicationMode = useApplicationNavigation((state) => state.mode)
+  const showLauncher = useApplicationNavigation((state) => state.showLauncher)
+  const leaveCurrentIde = useApplicationNavigation((state) => state.leaveIde)
+  const openSandbox = useApplicationNavigation((state) => state.openSandbox)
+  const openClassrooms = useApplicationNavigation((state) => state.openClassrooms)
+  const beginModeTransition = useApplicationNavigation((state) => state.beginTransition)
+  const openAssignmentMode = useApplicationNavigation((state) => state.openAssignment)
+  const isCurrentModeTransition = useApplicationNavigation((state) => state.isCurrentTransition)
+  const resetApplicationNavigation = useApplicationNavigation((state) => state.reset)
+
+  const [classroomAssignmentProgress, setClassroomAssignmentProgress] = useState<ClassroomAssignmentProgressSnapshot | null>(null)
+  const [classroomMastery, setClassroomMastery] = useState<ClassroomMasterySnapshot | null>(null)
+  const [classroomAnalytics, setClassroomAnalytics] = useState<ClassroomAiAnalyticsSnapshot | null>(null)
+  const [cloudSubmission, setCloudSubmission] = useState<{ assignmentId: string; studentId: string; submission: AssignmentSubmission } | null>(null)
+  const classroomMasterySequence = useRef(0)
+  const classroomAnalyticsSequence = useRef(0)
+  const classroomProgressSequence = useRef(0)
+  const cloudSubmissionSequence = useRef(0)
 
   useEffect(() => {
     try {
@@ -479,9 +507,112 @@ export default function App(): React.JSX.Element {
       setClassrooms(result)
       setClassroomActionVersion((version) => version + 1)
       setCloudError(null)
-      setActivity('classrooms')
     },
     onError: (error) => setCloudError(errorMessage(error))
+  })
+
+  const updateClassroomMutation = useMutation({
+    mutationFn: (request: ClassroomUpdateRequest) => window.desktop.updateClassroom(request),
+    onSuccess: (result) => {
+      setClassrooms(result)
+      setClassroomActionVersion((version) => version + 1)
+      setCloudError(null)
+    },
+    onError: (error) => setCloudError(errorMessage(error))
+  })
+
+  const addClassroomStudentMutation = useMutation({
+    mutationFn: ({ classroomId, email }: { classroomId: string; email: string }) => window.desktop.addClassroomStudent(classroomId, email),
+    onSuccess: (result) => {
+      setClassrooms(result)
+      setClassroomActionVersion((version) => version + 1)
+      setCloudError(null)
+    },
+    onError: (error) => setCloudError(errorMessage(error))
+  })
+
+  const removeClassroomStudentMutation = useMutation({
+    mutationFn: ({ classroomId, userId }: { classroomId: string; userId: string }) => window.desktop.removeClassroomStudent(classroomId, userId),
+    onSuccess: (result) => {
+      setClassrooms(result)
+      setClassroomActionVersion((version) => version + 1)
+      setCloudError(null)
+    },
+    onError: (error) => setCloudError(errorMessage(error))
+  })
+
+  const leaveClassroomMutation = useMutation({
+    mutationFn: window.desktop.leaveClassroom,
+    onSuccess: (result) => {
+      setClassrooms(result)
+      setClassroomActionVersion((version) => version + 1)
+      setCloudError(null)
+    },
+    onError: (error) => setCloudError(errorMessage(error))
+  })
+
+  const classroomMasteryMutation = useMutation({
+    mutationFn: async ({ classroomId, requestId }: { classroomId: string; requestId: number }) => ({
+      classroomId,
+      requestId,
+      snapshot: await window.desktop.listClassroomMastery(classroomId)
+    }),
+    onSuccess: (result) => {
+      if (isCurrentClassroomRequest(useApplicationNavigation.getState().mode, result.classroomId, 'mastery', result.requestId, classroomMasterySequence.current)) setClassroomMastery(result.snapshot)
+    },
+    onError: (error, request) => {
+      if (isCurrentClassroomRequest(useApplicationNavigation.getState().mode, request.classroomId, 'mastery', request.requestId, classroomMasterySequence.current)) setCloudError(errorMessage(error))
+    }
+  })
+
+  const classroomAnalyticsMutation = useMutation({
+    mutationFn: async ({ classroomId, requestId }: { classroomId: string; requestId: number }) => ({
+      classroomId,
+      requestId,
+      snapshot: await window.desktop.listClassroomAiAnalytics(classroomId)
+    }),
+    onSuccess: (result) => {
+      if (isCurrentClassroomRequest(useApplicationNavigation.getState().mode, result.classroomId, 'analytics', result.requestId, classroomAnalyticsSequence.current)) setClassroomAnalytics(result.snapshot)
+    },
+    onError: (error, request) => {
+      if (isCurrentClassroomRequest(useApplicationNavigation.getState().mode, request.classroomId, 'analytics', request.requestId, classroomAnalyticsSequence.current)) setCloudError(errorMessage(error))
+    }
+  })
+
+  const classroomAssignmentProgressMutation = useMutation({
+    mutationFn: async ({ classroomId, requestId }: { classroomId: string; requestId: number }) => ({
+      classroomId,
+      requestId,
+      snapshot: await window.desktop.listClassroomAssignmentProgress(classroomId)
+    }),
+    onSuccess: (result) => {
+      const mode = useApplicationNavigation.getState().mode
+      if (result.requestId === classroomProgressSequence.current && mode.kind === 'classrooms' && mode.classroomId === result.snapshot.classroomId && mode.tab === 'assignments') {
+        setClassroomAssignmentProgress(result.snapshot)
+      }
+    },
+    onError: (error, request) => {
+      if (isCurrentClassroomRequest(useApplicationNavigation.getState().mode, request.classroomId, 'assignments', request.requestId, classroomProgressSequence.current)) setCloudError(errorMessage(error))
+    }
+  })
+
+  const cloudSubmissionMutation = useMutation({
+    mutationFn: async ({ assignmentId, classroomId, requestId, studentId }: { assignmentId: string; classroomId: string; requestId: number; studentId: string }) => ({
+      assignmentId,
+      classroomId,
+      requestId,
+      studentId,
+      submission: await window.desktop.openClassroomAssignmentSubmission(assignmentId, studentId)
+    }),
+    onSuccess: (result) => {
+      const mode = useApplicationNavigation.getState().mode
+      if (result.requestId === cloudSubmissionSequence.current && mode.kind === 'classrooms' && mode.classroomId === result.classroomId && mode.tab === 'assignments' && result.submission) {
+        setCloudSubmission({ assignmentId: result.assignmentId, studentId: result.studentId, submission: result.submission })
+      }
+    },
+    onError: (error, request) => {
+      if (isCurrentClassroomRequest(useApplicationNavigation.getState().mode, request.classroomId, 'assignments', request.requestId, cloudSubmissionSequence.current)) setCloudError(errorMessage(error))
+    }
   })
 
   const rotateInviteMutation = useMutation({
@@ -494,32 +625,79 @@ export default function App(): React.JSX.Element {
   })
 
   const publishAssignmentMutation = useMutation({
-    mutationFn: window.desktop.publishAssignment,
+    mutationFn: (variables: { classroomId: string; workspaceRoot: string; dueAt: string | null }) => window.desktop.publishAssignment(variables),
     onSuccess: (result) => {
+      clearWorkspace()
+      setAssignmentState(null)
       setClassrooms(result)
+      setClassroomActionVersion((version) => version + 1)
       setCloudError(null)
       addOutput('Published the assignment to the classroom.')
     },
     onError: (error) => setCloudError(errorMessage(error))
   })
 
+  // Opens a published classroom assignment and enters assignment mode. The mode context is
+  // synthesized from the classroom + assignment the portal already holds, so no extra backend
+  // round-trip is needed. ponytail: synthesize context here, revisit if the manifest carries richer context.
   const openClassroomAssignmentMutation = useMutation({
-    mutationFn: window.desktop.openClassroomAssignment,
-    onSuccess: (result) => {
-      if (!result) return
+    mutationFn: async ({ assignmentId, classroom, transitionId }: { assignmentId: string; classroom: Classroom; transitionId: number }) => ({
+      assignmentId,
+      classroom,
+      transitionId,
+      result: await window.desktop.setWorkspacePurpose('assignment').then(() => window.desktop.openClassroomAssignment(assignmentId))
+    }),
+    onSuccess: ({ assignmentId, classroom, result, transitionId }) => {
+      if (!result || !isCurrentModeTransition(transitionId)) {
+        void window.desktop.setWorkspacePurpose('sandbox')
+        return
+      }
+      const context = { classroomId: classroom.id, classroomName: classroom.name, assignmentId, assignmentTitle: result.assignmentTitle, role: classroom.role }
+      if (!openAssignmentMode(transitionId, context)) return
       setWorkspace(result.workspace)
       setActivity('assignments')
       addOutput(`Opened classroom assignment ${result.assignmentTitle}.`)
     },
-    onError: (error) => setCloudError(errorMessage(error))
+    onError: (error, variables) => {
+      void window.desktop.setWorkspacePurpose('sandbox')
+      if (isCurrentModeTransition(variables.transitionId)) setCloudError(errorMessage(error))
+    }
+  })
+
+  const authorClassroomAssignmentMutation = useMutation({
+    mutationFn: async ({ classroom, transitionId }: { classroom: Classroom; transitionId: number }) => ({
+      classroom,
+      transitionId,
+      result: await window.desktop.setWorkspacePurpose('assignment').then(() => window.desktop.openWorkspace())
+    }),
+    onSuccess: ({ classroom, result, transitionId }) => {
+      if (!result || !isCurrentModeTransition(transitionId)) {
+        void window.desktop.setWorkspacePurpose('sandbox')
+        return
+      }
+      const context = { classroomId: classroom.id, classroomName: classroom.name, assignmentId: null, assignmentTitle: 'New assignment', role: 'teacher' as const }
+      if (!openAssignmentMode(transitionId, context)) return
+      setWorkspace(result)
+      setActivity('assignments')
+      addOutput(`Opened ${result.name} for assignment authoring.`)
+    },
+    onError: (error, variables) => {
+      void window.desktop.setWorkspacePurpose('sandbox')
+      if (isCurrentModeTransition(variables.transitionId)) setCloudError(errorMessage(error))
+    }
   })
 
   const signOutMutation = useMutation({
     mutationFn: window.desktop.signOut,
+    onMutate: () => {
+      beginModeTransition()
+      void window.desktop.setWorkspacePurpose('sandbox')
+    },
     onSuccess: () => {
       setCloudAuth({ user: null })
       setClassrooms([])
       setCloudError(null)
+      resetApplicationNavigation()
     },
     onError: (error) => setCloudError(errorMessage(error))
   })
@@ -600,6 +778,43 @@ export default function App(): React.JSX.Element {
     if (cloudAuth?.user) classroomListMutation.mutate()
   }, [cloudAuth?.user?.id])
 
+  // Offline sessions never see the launcher/classroom portal, so drop straight into the sandbox
+  // workbench (otherwise the workbench-only effects, gated on sandbox/assignment, never run).
+  useEffect(() => {
+    if (cloudAuth?.offline && !cloudAuth.user && applicationMode.kind === 'launcher') openSandbox()
+  }, [cloudAuth?.offline, cloudAuth?.user, applicationMode.kind, openSandbox])
+
+  useEffect(() => {
+    const requestId = ++classroomMasterySequence.current
+    if (applicationMode.kind !== 'classrooms' || applicationMode.tab !== 'mastery' || !applicationMode.classroomId) return
+    setClassroomMastery(null)
+    classroomMasteryMutation.mutate({ classroomId: applicationMode.classroomId, requestId })
+  }, [applicationMode.kind, applicationMode.kind === 'classrooms' ? applicationMode.classroomId : null, applicationMode.kind === 'classrooms' ? applicationMode.tab : null])
+
+  useEffect(() => {
+    const requestId = ++classroomAnalyticsSequence.current
+    if (applicationMode.kind !== 'classrooms' || applicationMode.tab !== 'analytics' || !applicationMode.classroomId) return
+    setClassroomAnalytics(null)
+    classroomAnalyticsMutation.mutate({ classroomId: applicationMode.classroomId, requestId })
+  }, [applicationMode.kind, applicationMode.kind === 'classrooms' ? applicationMode.classroomId : null, applicationMode.kind === 'classrooms' ? applicationMode.tab : null])
+
+  useEffect(() => {
+    cloudSubmissionSequence.current += 1
+    classroomProgressSequence.current += 1
+    setCloudSubmission(null)
+    if (applicationMode.kind !== 'classrooms' || applicationMode.tab !== 'assignments' || !applicationMode.classroomId) {
+      setClassroomAssignmentProgress(null)
+      return
+    }
+    const classroom = classrooms.find((candidate) => candidate.id === applicationMode.classroomId)
+    if (classroom?.role !== 'teacher') {
+      setClassroomAssignmentProgress(null)
+      return
+    }
+    setClassroomAssignmentProgress(null)
+    classroomAssignmentProgressMutation.mutate({ classroomId: applicationMode.classroomId, requestId: classroomProgressSequence.current })
+  }, [applicationMode.kind, applicationMode.kind === 'classrooms' ? applicationMode.classroomId : null, applicationMode.kind === 'classrooms' ? applicationMode.tab : null, classrooms])
+
   useEffect(() => {
     if (restored.current) return
     restored.current = true
@@ -614,24 +829,23 @@ export default function App(): React.JSX.Element {
     setAssignmentProgressError(null)
     setReviewedSubmission(null)
     setAssignmentStudioOpen(false)
-    if (!workspace) return
+    if (!workspace || applicationMode.kind !== 'assignment') return
 
     void loadAssignment(workspace.rootPath)
-  }, [loadAssignment, workspace?.rootPath])
+  }, [applicationMode.kind, loadAssignment, workspace?.rootPath])
 
   useEffect(() => {
     if (activity === 'sourceControl' && workspace) gitMutation.mutate()
-    if (activity === 'classrooms' && cloudAuth?.user) classroomListMutation.mutate()
-    if (activity === 'assignments' && workspace) {
+    if (activity === 'assignments' && workspace && applicationMode.kind === 'assignment') {
       if (assignmentOpenLoad.current) assignmentOpenLoad.current = false
       else void loadAssignment(workspace.rootPath)
     }
-  }, [activity, workspace?.rootPath])
+  }, [activity, applicationMode.kind, workspace?.rootPath])
 
   useEffect(() => {
     const refreshOnFocus = () => {
       const current = useWorkbench.getState().workspace
-      if (current && useWorkbench.getState().activity === 'assignments' && !assignmentStudioOpen) {
+      if (current && useApplicationNavigation.getState().mode.kind === 'assignment' && useWorkbench.getState().activity === 'assignments' && !assignmentStudioOpen) {
         void loadAssignment(current.rootPath)
       }
     }
@@ -686,19 +900,24 @@ export default function App(): React.JSX.Element {
   )
 
   useEffect(() => {
-    if (!workspace || documents.length > 0 || automaticallyOpenedWorkspace.current === workspace.rootPath) return
+    if ((applicationMode.kind !== 'sandbox' && applicationMode.kind !== 'assignment') || !workspace || documents.length > 0 || automaticallyOpenedWorkspace.current === workspace.rootPath) return
     automaticallyOpenedWorkspace.current = workspace.rootPath
     const initialFile = findSuggestedFile(workspace.entries)
     if (initialFile) fileMutation.mutate({ filePath: initialFile.path })
-  }, [workspace?.rootPath])
+  }, [applicationMode.kind, workspace?.rootPath])
 
   const classroomBusy =
     classroomListMutation.isPending ||
     createClassroomMutation.isPending ||
+    updateClassroomMutation.isPending ||
     joinClassroomMutation.isPending ||
     rotateInviteMutation.isPending ||
+    addClassroomStudentMutation.isPending ||
+    removeClassroomStudentMutation.isPending ||
+    leaveClassroomMutation.isPending ||
     publishAssignmentMutation.isPending ||
     openClassroomAssignmentMutation.isPending ||
+    authorClassroomAssignmentMutation.isPending ||
     signOutMutation.isPending
 
   if (!cloudAuthLoaded || (!cloudAuth?.user && !cloudAuth?.offline)) {
@@ -726,6 +945,125 @@ export default function App(): React.JSX.Element {
         setCloudError(null)
       })
       .catch((error) => setCloudError(errorMessage(error)))
+  }
+
+  const enterSandbox = () => {
+    void window.desktop.setWorkspacePurpose('sandbox').then(() => {
+      setActivity('explorer')
+      openSandbox()
+    }).catch((error) => setCloudError(errorMessage(error)))
+  }
+
+  const returnToLauncher = () => {
+    void window.desktop.setWorkspacePurpose('sandbox').then(showLauncher).catch((error) => setCloudError(errorMessage(error)))
+  }
+
+  const navigateClassrooms = (classroomId: string | null = null, tab = applicationMode.kind === 'classrooms' ? applicationMode.tab : ('assignments' as const)) => {
+    void window.desktop.setWorkspacePurpose('sandbox').then(() => openClassrooms(classroomId, tab)).catch((error) => setCloudError(errorMessage(error)))
+  }
+
+  const leaveIde = () => {
+    const leavingAssignment = applicationMode.kind === 'assignment'
+    const retainDraftWorkspace = shouldRetainDraftWorkspace(
+      applicationMode,
+      Boolean(workspace && assignmentState?.manifest && assignmentState.workspaceRoot === workspace.rootPath)
+    )
+    void window.desktop.setWorkspacePurpose('sandbox').then(async () => {
+      if (leavingAssignment && !retainDraftWorkspace) {
+        clearWorkspace()
+      }
+      leaveCurrentIde()
+    }).catch((error) => addOutput(`Could not leave the IDE: ${errorMessage(error)}`))
+  }
+
+  const openClassroomAssignment = (classroom: Classroom, assignmentId: string) => {
+    const transitionId = beginModeTransition()
+    openClassroomAssignmentMutation.mutate({ assignmentId, classroom, transitionId })
+  }
+
+  const authorClassroomAssignment = (classroom: Classroom) => {
+    const transitionId = beginModeTransition()
+    authorClassroomAssignmentMutation.mutate({ classroom, transitionId })
+  }
+
+  if (cloudAuth.user && applicationMode.kind === 'launcher') {
+    return <WormieLauncher
+      user={cloudAuth.user}
+      workspace={workspace}
+      teachingCount={classrooms.filter((classroom) => classroom.role === 'teacher').length}
+      enrolledCount={classrooms.filter((classroom) => classroom.role === 'student').length}
+      onOpenSandbox={enterSandbox}
+      onOpenClassrooms={() => navigateClassrooms()}
+      onSignOut={() => signOutMutation.mutate()}
+    />
+  }
+
+  if (cloudAuth.user && applicationMode.kind === 'classrooms') {
+    return <ClassroomPortal
+      actionVersion={classroomActionVersion}
+      assignment={assignmentState}
+      assignmentProgress={classroomAssignmentProgress}
+      assignmentProgressBusy={classroomAssignmentProgressMutation.isPending}
+      analytics={classroomAnalytics}
+      analyticsBusy={classroomAnalyticsMutation.isPending}
+      busy={classroomBusy}
+      mastery={classroomMastery}
+      masteryBusy={classroomMasteryMutation.isPending}
+      classrooms={classrooms}
+      cloudSubmission={cloudSubmission}
+      cloudSubmissionBusy={cloudSubmissionMutation.isPending}
+      error={cloudError}
+      user={cloudAuth.user}
+      workspace={workspace}
+      selectedClassroomId={applicationMode.classroomId}
+      selectedTab={applicationMode.tab}
+      onBack={returnToLauncher}
+      onCreate={(request) => createClassroomMutation.mutate(request)}
+      onUpdateClassroom={(request) => updateClassroomMutation.mutate(request)}
+      onJoin={(invite) => joinClassroomMutation.mutate(invite)}
+      onRotateInvite={(classroomId) => rotateInviteMutation.mutate(classroomId)}
+      onCopyInvite={(inviteLink) => {
+        void window.desktop.copyClassroomInvite(inviteLink)
+          .then(() => addOutput('Copied the classroom invitation.'))
+          .catch((error) => setCloudError(errorMessage(error)))
+      }}
+      onAddStudent={(classroomId, email) => addClassroomStudentMutation.mutate({ classroomId, email })}
+      onRemoveStudent={(classroomId, userId) => removeClassroomStudentMutation.mutate({ classroomId, userId })}
+      onLeaveClassroom={(classroomId) => leaveClassroomMutation.mutate(classroomId)}
+      onAuthorAssignment={authorClassroomAssignment}
+      onOpenAssignment={openClassroomAssignment}
+      onOpenCloudSubmission={(assignmentId, studentId) => {
+        if (applicationMode.classroomId) {
+          const requestId = ++cloudSubmissionSequence.current
+          cloudSubmissionMutation.mutate({ assignmentId, classroomId: applicationMode.classroomId, requestId, studentId })
+        }
+      }}
+      onCloseCloudSubmission={() => {
+        cloudSubmissionSequence.current += 1
+        setCloudSubmission(null)
+      }}
+      onPublish={(classroomId, dueAt) => {
+        if (workspace) publishAssignmentMutation.mutate({ classroomId, workspaceRoot: workspace.rootPath, dueAt })
+      }}
+      onRefresh={() => {
+        classroomListMutation.mutate()
+        if (applicationMode.tab === 'assignments' && applicationMode.classroomId) {
+          const requestId = ++classroomProgressSequence.current
+          classroomAssignmentProgressMutation.mutate({ classroomId: applicationMode.classroomId, requestId })
+        }
+        if (applicationMode.tab === 'mastery' && applicationMode.classroomId) {
+          const requestId = ++classroomMasterySequence.current
+          classroomMasteryMutation.mutate({ classroomId: applicationMode.classroomId, requestId })
+        }
+        if (applicationMode.tab === 'analytics' && applicationMode.classroomId) {
+          const requestId = ++classroomAnalyticsSequence.current
+          classroomAnalyticsMutation.mutate({ classroomId: applicationMode.classroomId, requestId })
+        }
+      }}
+      onSelectClassroom={(classroomId) => navigateClassrooms(classroomId, applicationMode.tab)}
+      onSelectTab={(tab) => navigateClassrooms(applicationMode.classroomId, tab)}
+      onSignOut={() => signOutMutation.mutate()}
+    />
   }
 
   const modKey = window.desktop.platform === 'darwin' ? 'Cmd' : 'Ctrl'
@@ -771,7 +1109,17 @@ export default function App(): React.JSX.Element {
     { id: 'go-explorer', label: 'Go to Explorer', run: () => setActivity('explorer') },
     { id: 'go-search', label: 'Go to Search', run: () => setActivity('search') },
     { id: 'go-source-control', label: 'Go to Source Control', run: () => setActivity('sourceControl') },
-    { id: 'go-classrooms', label: 'Go to Classrooms', run: () => setActivity('classrooms') },
+    {
+      id: 'go-classrooms',
+      label: 'Open classrooms',
+      run: () => cloudAuth.user ? navigateClassrooms() : leaveOfflineMode()
+    },
+    {
+      id: 'return-launcher',
+      label: 'Switch desk (back to launcher)',
+      disabledReason: cloudAuth.user ? null : 'Sign in to switch desks',
+      run: () => leaveIde()
+    },
     { id: 'go-assignments', label: 'Go to Assignments', run: () => setActivity('assignments') },
     { id: 'go-knowledge', label: 'Go to Knowledge', run: () => setActivity('learning') },
     { id: 'go-settings', label: 'Go to Settings', run: () => setActivity('settings') },
@@ -790,13 +1138,17 @@ export default function App(): React.JSX.Element {
   return (
     <div className="app-shell" data-platform={window.desktop.platform}>
       <header className="titlebar" inert={assignmentStudioOpen || inviteDialogOpen ? true : undefined}>
-        <div className="titlebar-brand"><span>Wormie</span></div>
+        {cloudAuth.user
+          ? <button className="titlebar-brand titlebar-home" onClick={leaveIde} type="button"><ArrowLeft size={13} /><BrandLogo /><span>{applicationMode.kind === 'assignment' ? 'Classroom' : 'Wormie'}</span></button>
+          : <div className="titlebar-brand"><BrandLogo /><span>Wormie</span></div>}
         <button className="command-trigger" onClick={() => setCommandPaletteOpen(true)} type="button">
           <Search size={13} />
           <span>Search commands</span>
           <kbd>{window.desktop.platform === 'darwin' ? 'Cmd' : 'Ctrl'} K</kbd>
         </button>
-        <div className="titlebar-workspace">{workspace?.name ?? 'No workspace'}</div>
+        <div className="titlebar-workspace">{applicationMode.kind === 'assignment'
+          ? <><span className="titlebar-role">{applicationMode.context.role}</span>{applicationMode.context.classroomName} / {assignmentState?.manifest?.title ?? applicationMode.context.assignmentTitle}</>
+          : (workspace?.name ?? 'No workspace')}</div>
       </header>
 
       <div
@@ -839,33 +1191,6 @@ export default function App(): React.JSX.Element {
             onTrustRepository={(repositoryRoot) => gitTrustMutation.mutate(repositoryRoot)}
             status={workspace && gitMutation.data?.workspaceRoot === workspace.rootPath ? gitMutation.data : null}
             trustingRoot={gitTrustMutation.isPending ? gitTrustMutation.variables : null}
-            workspace={workspace}
-          />
-        )}
-        {activity === 'classrooms' && !cloudAuth.user && <OfflineClassroomsSidebar error={cloudError} onSignIn={leaveOfflineMode} />}
-        {activity === 'classrooms' && cloudAuth.user && (
-          <ClassroomPanel
-            actionVersion={classroomActionVersion}
-            assignment={assignmentState}
-            busy={classroomBusy}
-            classrooms={classrooms}
-            error={cloudError}
-            onCopyInvite={(inviteLink) => {
-              void window.desktop.copyClassroomInvite(inviteLink)
-                .then(() => addOutput('Copied the classroom invitation.'))
-                .catch((error) => setCloudError(errorMessage(error)))
-            }}
-            onCreate={(request) => createClassroomMutation.mutate(request)}
-            onJoin={(invite) => joinClassroomMutation.mutate(invite)}
-            onOpenAssignment={(assignmentId) => openClassroomAssignmentMutation.mutate(assignmentId)}
-            onPublish={(classroomId) => {
-              if (!workspace) return
-              publishAssignmentMutation.mutate({ classroomId, workspaceRoot: workspace.rootPath })
-            }}
-            onRefresh={() => classroomListMutation.mutate()}
-            onRotateInvite={(classroomId) => rotateInviteMutation.mutate(classroomId)}
-            onSignOut={() => signOutMutation.mutate()}
-            user={cloudAuth.user}
             workspace={workspace}
           />
         )}
@@ -940,7 +1265,7 @@ export default function App(): React.JSX.Element {
             workspace={workspace}
           />
         )}
-        {activity === 'learning' && <LearningSidebar />}
+        {activity === 'learning' && <KnowledgeProfile />}
         {activity === 'settings' && <SettingsSidebar />}
 
         <PanelResizeHandle
@@ -1001,7 +1326,7 @@ export default function App(): React.JSX.Element {
       </div>
 
       <footer className="statusbar" inert={assignmentStudioOpen || inviteDialogOpen ? true : undefined}>
-        <span className="status-mode"><BookOpenText size={12} /> Learning mode</span>
+        <span className="status-mode"><Code2 size={12} /> {applicationMode.kind === 'assignment' ? 'Assignment mode' : 'Sandbox mode'}</span>
         {!cloudAuth.user && <span className="status-offline"><CloudOff size={11} /> Offline</span>}
         <span className="status-open-files">{documents.length} open {documents.length === 1 ? 'file' : 'files'}</span>
         {dirtyCount > 0 && <span className="status-dirty">{dirtyCount} unsaved</span>}
@@ -1026,7 +1351,7 @@ export default function App(): React.JSX.Element {
           onConfirm={() => {
             const inviteLink = pendingClassroomInvite
             setPendingClassroomInvite(null)
-            setActivity('classrooms')
+            navigateClassrooms()
             joinClassroomMutation.mutate(inviteLink)
           }}
           onDecline={() => setPendingClassroomInvite(null)}
@@ -1055,31 +1380,6 @@ export default function App(): React.JSX.Element {
         )}
       </AnimatePresence>
     </div>
-  )
-}
-
-function LearningSidebar(): React.JSX.Element {
-  return (
-    <aside className="side-panel info-panel">
-      <div className="panel-heading"><span>Knowledge</span><BookOpenText size={15} /></div>
-      <KnowledgePanel />
-    </aside>
-  )
-}
-
-function OfflineClassroomsSidebar({ error, onSignIn }: { error: string | null; onSignIn: () => void }): React.JSX.Element {
-  return (
-    <aside className="side-panel info-panel">
-      <div className="panel-heading"><span>Classrooms</span><GraduationCap size={15} /></div>
-      <section className="classroom-empty">
-        <div><CloudOff size={19} /></div>
-        <span className="classroom-overline">Offline mode</span>
-        <h3>Classrooms need an account.</h3>
-        <p>You are working offline. Sign in to create classrooms, join with an invite, and share assignments.</p>
-        <button className="offline-signin" onClick={onSignIn} type="button">Sign in</button>
-        {error && <p className="classroom-error" role="alert">{error}</p>}
-      </section>
-    </aside>
   )
 }
 

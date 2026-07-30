@@ -43,6 +43,7 @@ type WorkbenchState = {
   passingScore: number
   proposalReview: ProposalReview | null
   setWorkspace: (workspace: WorkspaceSnapshot) => void
+  clearWorkspace: () => void
   openDocument: (file: OpenFile, line?: number) => void
   updateDocument: (filePath: string, content: string) => void
   reloadDocument: (file: OpenFile) => void
@@ -103,6 +104,8 @@ export const useWorkbench = create<WorkbenchState>((set) => ({
         ...(changedWorkspace ? withOutput(state, `Opened workspace ${workspace.name}.`) : {})
       }
     }),
+  clearWorkspace: () =>
+    set({ workspace: null, documents: [], activePath: null, revealLine: null, proposalReview: null }),
   openDocument: (file, line) =>
     set((state) => {
       const existingDocument = state.documents.some((document) => document.path === file.path)

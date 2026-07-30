@@ -7,17 +7,24 @@ import { createClient } from '@supabase/supabase-js'
 import { z } from 'zod'
 import {
   IPC_CHANNELS,
+  type AssignmentSubmission,
   type Classroom,
+  type ClassroomAiAnalyticsSnapshot,
+  type ClassroomAssignmentProgressSnapshot,
   type ClassroomCreateRequest,
+  type ClassroomMasterySnapshot,
   type ClassroomOpenAssignmentResult,
   type ClassroomPublishRequest,
+  type ClassroomUpdateRequest,
   type CloudAuthCredentials,
   type CloudAuthState,
   type WorkspaceSnapshot
 } from '../../shared/contracts'
 import { createAssignmentPackage, importAssignmentPackage } from '../assignments/package'
+import { assignmentManifestSchema } from '../assignments/schema'
+import { validateAssignmentSubmission } from '../assignments/submission'
 import { isStudentWorkspaceRoot } from '../assignments/studentWorkspace'
-import { assignmentBucket, supabasePublishableKey, supabaseUrl } from './config'
+import { assignmentBucket, assignmentSubmissionBucket, supabasePublishableKey, supabaseUrl } from './config'
 import { inviteCodeFrom } from './invite'
 import { SecureAuthStorage } from './secureAuthStorage'
 
@@ -31,10 +38,78 @@ const createClassroomSchema = z.object({
   name: z.string().trim().min(1).max(120),
   description: z.string().trim().max(1000)
 }).strict()
+const classroomUpdateSchema = z.object({
+  classroomId: z.uuid(),
+  name: z.string().trim().min(1).max(120),
+  description: z.string().trim().max(1000)
+}).strict()
+const maxCloudSubmissionBytes = 16 * 1024 * 1024
 const publishSchema = z.object({
   classroomId: z.uuid(),
-  workspaceRoot: z.string().min(1).max(4096)
+  workspaceRoot: z.string().min(1).max(4096),
+  dueAt: z.iso.datetime().refine((value) => Date.parse(value) > Date.now(), 'The due date must be in the future.').nullable()
 }).strict()
+const isoTimestampSchema = z.string().refine((value) => Number.isFinite(Date.parse(value)), 'Invalid timestamp.')
+const analyticsNumberSchema = z.coerce.number().finite().min(0).max(Number.MAX_SAFE_INTEGER)
+const masteryRowSchema = z.object({ classroom_id: z.uuid(), student_id: z.uuid(), concept_id: z.string(), concept_name: z.string(), mastery: z.number(), attempts: z.number(), correct: z.number(), updated_at: z.string() })
+const masteryEventRowSchema = z.object({ student_id: z.uuid(), assignment_id: z.uuid().nullable(), quiz_id: z.uuid(), attempt: z.number(), score: z.number(), passed: z.boolean(), title: z.string(), completed_at: z.string() })
+const analyticsRowSchema = z.object({
+  student_id: z.uuid(),
+  request_count: analyticsNumberSchema,
+  total_request_characters: analyticsNumberSchema,
+  average_request_characters: analyticsNumberSchema,
+  quiz_attempt_count: analyticsNumberSchema,
+  quiz_question_count: analyticsNumberSchema,
+  average_quiz_score: z.coerce.number().min(0).max(100).nullable(),
+  micro_requests: analyticsNumberSchema,
+  small_requests: analyticsNumberSchema,
+  medium_requests: analyticsNumberSchema,
+  large_requests: analyticsNumberSchema,
+  input_tokens: analyticsNumberSchema,
+  cached_input_tokens: analyticsNumberSchema,
+  output_tokens: analyticsNumberSchema,
+  reasoning_output_tokens: analyticsNumberSchema,
+  total_tokens: analyticsNumberSchema,
+  reported_credits: z.coerce.number().min(0).max(1_000_000).nullable(),
+  last_activity_at: isoTimestampSchema.nullable()
+})
+const assignmentProgressRowSchema = z.object({
+  assignment_id: z.uuid(),
+  student_id: z.uuid(),
+  status: z.enum(['not-started', 'in-progress', 'submitted']),
+  completed_tasks: z.coerce.number().int().min(0).max(50),
+  total_tasks: z.coerce.number().int().min(1).max(50),
+  started_at: isoTimestampSchema.nullable(),
+  updated_at: isoTimestampSchema.nullable(),
+  submitted_at: isoTimestampSchema.nullable(),
+  submission_available: z.boolean(),
+  request_count: analyticsNumberSchema,
+  average_request_characters: analyticsNumberSchema,
+  quiz_attempt_count: analyticsNumberSchema,
+  quiz_question_count: analyticsNumberSchema,
+  average_quiz_score: z.coerce.number().min(0).max(100).nullable(),
+  micro_requests: analyticsNumberSchema,
+  small_requests: analyticsNumberSchema,
+  medium_requests: analyticsNumberSchema,
+  large_requests: analyticsNumberSchema,
+  total_tokens: analyticsNumberSchema,
+  reported_credits: z.coerce.number().min(0).max(1_000_000).nullable(),
+  ai_last_activity_at: isoTimestampSchema.nullable()
+})
+const submissionMetadataSchema = z.object({
+  classroom_id: z.uuid(),
+  assignment_id: z.uuid(),
+  student_id: z.uuid(),
+  submission_path: z.string().min(1).max(500),
+  submission_sha256: z.string().regex(/^[a-f0-9]{64}$/),
+  submission_bytes: z.coerce.number().int().min(1).max(maxCloudSubmissionBytes)
+})
+const submissionAssignmentSchema = z.object({
+  classroom_id: z.uuid(),
+  local_assignment_id: z.uuid(),
+  manifest: assignmentManifestSchema,
+  manifest_revision: z.string().regex(/^[a-f0-9]{64}$/)
+})
 const classroomRowSchema = z.object({
   id: z.uuid(), name: z.string(), description: z.string(), owner_id: z.uuid(), created_at: z.string()
 })
@@ -45,7 +120,7 @@ const inviteRowSchema = z.object({ classroom_id: z.uuid(), code: z.string().rege
 const profileRowSchema = z.object({ id: z.uuid(), display_name: z.string() })
 const assignmentRowSchema = z.object({
   id: z.uuid(), classroom_id: z.uuid(), local_assignment_id: z.uuid(), title: z.string(), summary: z.string(),
-  published_at: z.string(), published_by: z.uuid()
+  published_at: z.string(), due_at: z.string().nullable(), published_by: z.uuid()
 })
 const downloadableAssignmentSchema = z.object({ id: z.uuid(), title: z.string(), package_path: z.string(), package_sha256: z.string().regex(/^[a-f0-9]{64}$/) })
 
@@ -135,7 +210,7 @@ export function registerCloudHandlers(
       client.from('classrooms').select('id,name,description,owner_id,created_at').order('created_at'),
       client.from('classroom_members').select('classroom_id,user_id,role,joined_at'),
       client.from('classroom_invites').select('classroom_id,code').is('revoked_at', null),
-      client.from('classroom_assignments').select('id,classroom_id,local_assignment_id,title,summary,published_at,published_by').order('published_at', { ascending: false })
+      client.from('classroom_assignments').select('id,classroom_id,local_assignment_id,title,summary,published_at,due_at,published_by').order('published_at', { ascending: false })
     ])
     for (const result of [classroomsResult, membersResult, invitesResult, assignmentsResult]) {
       if (result.error) throw cleanError(result.error, 'Could not load classrooms.')
@@ -189,6 +264,7 @@ export function registerCloudHandlers(
             title: assignment.title,
             summary: assignment.summary,
             publishedAt: assignment.published_at,
+            dueAt: assignment.due_at,
             publishedBy: assignment.published_by
           }))
       }
@@ -282,6 +358,198 @@ export function registerCloudHandlers(
     return listClassrooms(user)
   })
 
+  ipcMain.handle(IPC_CHANNELS.cloudUpdateClassroom, async (event, input: ClassroomUpdateRequest): Promise<Classroom[]> => {
+    assertTrusted(event)
+    const request = classroomUpdateSchema.parse(input)
+    const user = await requireUser()
+    const { error } = await client.from('classrooms')
+      .update({ name: request.name, description: request.description })
+      .eq('id', request.classroomId)
+      .select('id')
+      .single()
+    if (error) throw cleanError(error, 'Could not update the classroom. Only its teacher can change these details.')
+    return listClassrooms(user)
+  })
+
+  ipcMain.handle(IPC_CHANNELS.cloudAddStudent, async (event, classroomId: string, email: string): Promise<Classroom[]> => {
+    assertTrusted(event)
+    const id = z.uuid().parse(classroomId)
+    const normalizedEmail = emailSchema.parse(email)
+    const user = await requireUser()
+    const { data, error } = await client.rpc('add_classroom_student_by_email', {
+      student_email: normalizedEmail,
+      target_classroom_id: id
+    })
+    if (error) throw cleanError(error, 'Could not add the student.')
+    if (data !== true) throw new Error('No eligible account could be added. Check the email or send an invitation instead.')
+    return listClassrooms(user)
+  })
+
+  ipcMain.handle(IPC_CHANNELS.cloudRemoveStudent, async (event, classroomId: string, userId: string): Promise<Classroom[]> => {
+    assertTrusted(event)
+    const id = z.uuid().parse(classroomId)
+    const studentId = z.uuid().parse(userId)
+    const user = await requireUser()
+    const { data, error } = await client.rpc('remove_classroom_student', {
+      student_user_id: studentId,
+      target_classroom_id: id
+    })
+    if (error) throw cleanError(error, 'Could not remove the student.')
+    if (data !== true) throw new Error('The student is no longer enrolled in this classroom.')
+    return listClassrooms(user)
+  })
+
+  ipcMain.handle(IPC_CHANNELS.cloudLeaveClassroom, async (event, classroomId: string): Promise<Classroom[]> => {
+    assertTrusted(event)
+    const id = z.uuid().parse(classroomId)
+    const user = await requireUser()
+    const { data, error } = await client.rpc('leave_classroom', { target_classroom_id: id })
+    if (error) throw cleanError(error, 'Could not leave the classroom.')
+    if (data !== true) throw new Error('Only enrolled students can leave this classroom.')
+    return listClassrooms(user)
+  })
+
+  // ponytail: teacher analytics read directly from Supabase; the student-side sync queue that
+  // upstream flushed before reading isn't wired in this fork, so pendingSyncCount is always 0.
+  ipcMain.handle(IPC_CHANNELS.cloudListClassroomMastery, async (event, classroomId: string): Promise<ClassroomMasterySnapshot> => {
+    assertTrusted(event)
+    const id = z.uuid().parse(classroomId)
+    await requireUser()
+    const [masteryResult, eventsResult] = await Promise.all([
+      client.from('classroom_mastery').select('classroom_id,student_id,concept_id,concept_name,mastery,attempts,correct,updated_at').eq('classroom_id', id).order('updated_at', { ascending: false }),
+      client.from('classroom_mastery_events').select('student_id,assignment_id,quiz_id,attempt,score,passed,title,completed_at').eq('classroom_id', id).order('completed_at', { ascending: false }).limit(100)
+    ])
+    if (masteryResult.error) throw cleanError(masteryResult.error, 'Could not load classroom mastery.')
+    if (eventsResult.error) throw cleanError(eventsResult.error, 'Could not load classroom mastery activity.')
+    return {
+      classroomId: id,
+      concepts: z.array(masteryRowSchema).parse(masteryResult.data ?? []).map((row) => ({
+        studentId: row.student_id,
+        conceptId: row.concept_id,
+        conceptName: row.concept_name,
+        mastery: row.mastery,
+        attempts: row.attempts,
+        correct: row.correct,
+        updatedAt: row.updated_at
+      })),
+      events: z.array(masteryEventRowSchema).parse(eventsResult.data ?? []).map((row) => ({
+        studentId: row.student_id,
+        assignmentId: row.assignment_id,
+        quizId: row.quiz_id,
+        attempt: row.attempt,
+        score: row.score,
+        passed: row.passed,
+        title: row.title,
+        completedAt: row.completed_at
+      })),
+      pendingSyncCount: 0
+    }
+  })
+
+  ipcMain.handle(IPC_CHANNELS.cloudListClassroomAiAnalytics, async (event, classroomId: string): Promise<ClassroomAiAnalyticsSnapshot> => {
+    assertTrusted(event)
+    const id = z.uuid().parse(classroomId)
+    await requireUser()
+    const result = await client.rpc('get_classroom_ai_analytics', { target_classroom_id: id })
+    if (result.error) throw cleanError(result.error, 'Could not load classroom AI analytics.')
+    return {
+      classroomId: id,
+      students: z.array(analyticsRowSchema).parse(result.data ?? []).map((row) => ({
+        studentId: row.student_id,
+        requestCount: row.request_count,
+        totalRequestCharacters: row.total_request_characters,
+        averageRequestCharacters: row.average_request_characters,
+        quizAttemptCount: row.quiz_attempt_count,
+        quizQuestionCount: row.quiz_question_count,
+        averageQuizScore: row.average_quiz_score,
+        requestScopes: { micro: row.micro_requests, small: row.small_requests, medium: row.medium_requests, large: row.large_requests },
+        inputTokens: row.input_tokens,
+        cachedInputTokens: row.cached_input_tokens,
+        outputTokens: row.output_tokens,
+        reasoningOutputTokens: row.reasoning_output_tokens,
+        totalTokens: row.total_tokens,
+        reportedCredits: row.reported_credits,
+        lastActivityAt: row.last_activity_at
+      })),
+      pendingSyncCount: 0
+    }
+  })
+
+  ipcMain.handle(IPC_CHANNELS.cloudListAssignmentProgress, async (event, classroomId: string): Promise<ClassroomAssignmentProgressSnapshot> => {
+    assertTrusted(event)
+    const id = z.uuid().parse(classroomId)
+    await requireUser()
+    const result = await client.rpc('get_classroom_assignment_overview', { target_classroom_id: id })
+    if (result.error) throw cleanError(result.error, 'Could not load assignment progress.')
+    return {
+      classroomId: id,
+      entries: z.array(assignmentProgressRowSchema).parse(result.data ?? []).map((row) => ({
+        assignmentId: row.assignment_id,
+        studentId: row.student_id,
+        status: row.status,
+        completedTasks: row.completed_tasks,
+        totalTasks: row.total_tasks,
+        startedAt: row.started_at,
+        updatedAt: row.updated_at,
+        submittedAt: row.submitted_at,
+        submissionAvailable: row.submission_available,
+        aiUsage: {
+          requestCount: row.request_count,
+          averageRequestCharacters: row.average_request_characters,
+          quizAttemptCount: row.quiz_attempt_count,
+          quizQuestionCount: row.quiz_question_count,
+          averageQuizScore: row.average_quiz_score,
+          requestScopes: { micro: row.micro_requests, small: row.small_requests, medium: row.medium_requests, large: row.large_requests },
+          totalTokens: row.total_tokens,
+          reportedCredits: row.reported_credits,
+          lastActivityAt: row.ai_last_activity_at
+        }
+      }))
+    }
+  })
+
+  ipcMain.handle(IPC_CHANNELS.cloudOpenAssignmentSubmission, async (event, assignmentId: string, studentId: string): Promise<AssignmentSubmission> => {
+    assertTrusted(event)
+    const targetAssignmentId = z.uuid().parse(assignmentId)
+    const targetStudentId = z.uuid().parse(studentId)
+    await requireUser()
+    const [metadataResult, assignmentResult] = await Promise.all([
+      client.from('classroom_assignment_progress')
+        .select('classroom_id,assignment_id,student_id,submission_path,submission_sha256,submission_bytes')
+        .eq('assignment_id', targetAssignmentId)
+        .eq('student_id', targetStudentId)
+        .eq('status', 'submitted')
+        .single(),
+      client.from('classroom_assignments')
+        .select('classroom_id,local_assignment_id,manifest,manifest_revision')
+        .eq('id', targetAssignmentId)
+        .single()
+    ])
+    if (metadataResult.error) throw cleanError(metadataResult.error, 'Could not find this student submission.')
+    if (assignmentResult.error) throw cleanError(assignmentResult.error, 'Could not verify the submitted assignment.')
+    const metadata = submissionMetadataSchema.parse(metadataResult.data)
+    const assignment = submissionAssignmentSchema.parse(assignmentResult.data)
+    if (metadata.assignment_id !== targetAssignmentId || metadata.student_id !== targetStudentId || metadata.classroom_id !== assignment.classroom_id) {
+      throw new Error('The submission metadata does not match the classroom assignment.')
+    }
+    const download = await client.storage.from(assignmentSubmissionBucket).download(metadata.submission_path)
+    if (download.error) throw cleanError(download.error, 'Could not download the student submission.')
+    if (download.data.size !== metadata.submission_bytes || download.data.size > maxCloudSubmissionBytes) {
+      throw new Error('The cloud submission size does not match its recorded metadata.')
+    }
+    const payload = Buffer.from(await download.data.arrayBuffer())
+    if (createHash('sha256').update(payload).digest('hex') !== metadata.submission_sha256) {
+      throw new Error('The cloud submission failed its integrity check.')
+    }
+    let raw: unknown
+    try {
+      raw = JSON.parse(payload.toString('utf8'))
+    } catch {
+      throw new Error('The cloud submission contains invalid JSON.')
+    }
+    return validateAssignmentSubmission(raw, assignment.manifest, assignment.manifest_revision)
+  })
+
   ipcMain.handle(IPC_CHANNELS.cloudJoinClassroom, async (event, invite: string): Promise<Classroom[]> => {
     assertTrusted(event)
     const user = await requireUser()
@@ -330,6 +598,7 @@ export function registerCloudHandlers(
       local_assignment_id: manifest.id,
       title: manifest.title,
       summary: manifest.summary,
+      due_at: request.dueAt,
       manifest,
       manifest_revision: assignmentPackage.assignmentRevision,
       package_sha256: packageSha256,

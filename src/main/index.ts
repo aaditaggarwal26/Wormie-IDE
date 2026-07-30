@@ -1,5 +1,5 @@
 import path from 'node:path'
-import { app, BrowserWindow, screen, shell, type IpcMainEvent, type IpcMainInvokeEvent } from 'electron'
+import { app, BrowserWindow, ipcMain, screen, shell, type IpcMainEvent, type IpcMainInvokeEvent } from 'electron'
 import Store from 'electron-store'
 import { registerAgentHandlers } from './agent'
 import { registerAssignmentHandlers } from './assignments'
@@ -12,17 +12,25 @@ import { UnderstandingController } from './understanding'
 import { safeStoragePrivateQuestionCrypto } from './understanding/secureQuestionStorage'
 import { UnderstandingRepository } from './understanding/store'
 import { registerWorkspaceHandlers } from './workspace'
-import { IPC_CHANNELS } from '../shared/contracts'
+import { IPC_CHANNELS, type WorkspacePurpose } from '../shared/contracts'
 import { classroomInviteFromArguments, classroomInviteLink } from './cloud/invite'
+import { MasteryRepository } from './mastery/repository'
+import { MasteryService } from './mastery/service'
+import { KnowledgeGraph } from './mastery/graph'
+import { canonicalConcepts } from './mastery/catalog'
+import { registerMasteryIpc } from './mastery/ipc'
 
 const store = new Store<AppPreferences>({ name: 'preferences' })
 const trustedWebContents = new Set<number>()
 const rendererFilePath = path.join(__dirname, '../renderer/index.html')
 const isTrustedRendererUrl = createRendererUrlValidator(process.env.ELECTRON_RENDERER_URL, rendererFilePath)
 const understandingStore = new Store({ name: 'understanding-state' })
-const understanding = new UnderstandingController(
-  new UnderstandingRepository(understandingStore, safeStoragePrivateQuestionCrypto)
-)
+const understandingRepository = new UnderstandingRepository(understandingStore, safeStoragePrivateQuestionCrypto)
+const masteryStore = new Store({ name: 'mastery-state' })
+const masteryRepository = new MasteryRepository(masteryStore, Object.values(understandingRepository.read().mastery))
+const mastery = new MasteryService(masteryRepository, new KnowledgeGraph(canonicalConcepts))
+const understanding = new UnderstandingController(understandingRepository, mastery)
+let workspacePurpose: WorkspacePurpose = 'sandbox'
 let pendingClassroomInvite = classroomInviteFromArguments(process.argv)
 
 if (process.defaultApp) {
@@ -140,6 +148,12 @@ if (!app.requestSingleInstanceLock()) {
     isTrustedSender
   )
   understanding.registerIpc(isTrustedSender)
+  registerMasteryIpc(mastery, isTrustedSender)
+  ipcMain.handle(IPC_CHANNELS.workspaceSetPurpose, (event, purpose: unknown): void => {
+    if (!isTrustedSender(event)) throw new Error('Untrusted renderer request.')
+    if (purpose !== 'sandbox' && purpose !== 'assignment') throw new Error('Invalid workspace purpose.')
+    workspacePurpose = purpose
+  })
   registerGitHandlers(workspace.getWorkspaceRoot, understanding, isTrustedSender)
   registerTerminalHandlers(workspace.getWorkspaceRoot, isTrustedSender)
   registerAgentHandlers(store, workspace.getWorkspaceRoot, understanding, progressStorageRoot, isTrustedSender)

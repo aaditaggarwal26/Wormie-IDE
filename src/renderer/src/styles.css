@@ -1084,6 +1084,8 @@ body[data-resize-orientation="horizontal"], body[data-resize-orientation="horizo
 .mastery-hero[data-empty="true"] { opacity: .85; }
 .mastery-orbit { position: relative; display: grid; place-items: center; width: 58px; height: 58px; flex-shrink: 0; border-radius: 999px; border: 2px solid var(--accent-border); background: var(--accent-inset); }
 .mastery-orbit span { color: var(--acid); font-size: 17px; font-weight: 700; }
+/* Empty states carry a word, not a number, so they must not use the display size. */
+.mastery-orbit span[data-empty="true"] { color: var(--faint); font-size: 15px; font-weight: 600; }
 .mastery-orbit i { position: absolute; bottom: -6px; padding: 1px 5px; border-radius: 999px; border: 1px solid var(--line-bright); background: var(--inset); color: var(--muted); font-size: 9px; font-style: normal; }
 .mastery-kicker { margin: 0 0 3px; color: var(--faint); font-size: 9px; font-weight: 700; letter-spacing: .1em; text-transform: uppercase; }
 .mastery-hero h3 { margin: 0 0 4px; color: var(--text-bright); font-size: 14px; }
@@ -1101,6 +1103,7 @@ body[data-resize-orientation="horizontal"], body[data-resize-orientation="horizo
 .domain-map button[data-empty="true"] { opacity: .55; }
 .domain-map span { color: var(--text); font-size: 11px; }
 .domain-map b { color: var(--acid); font-size: 15px; }
+.domain-map b[data-empty="true"] { color: var(--faint); font-size: 11px; font-weight: 600; }
 .domain-map i { position: absolute; left: 0; bottom: 0; height: 3px; background: var(--acid); }
 .mastery-controls { display: flex; gap: 8px; align-items: center; justify-content: space-between; }
 .mastery-controls > div { display: flex; gap: 4px; }

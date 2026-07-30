@@ -137,7 +137,9 @@ export function KnowledgeProfile(): React.JSX.Element {
         <div className="knowledge-scroll">
           <section className="mastery-hero" data-empty={overview.assessedConcepts === 0}>
             <div className="mastery-orbit" title={confidenceLabel(overview.overallConfidence)}>
-              <span>{masteryPercent(overview.overallMastery)}</span>
+              <span aria-label={masteryPercent(overview.overallMastery)} data-empty={overview.overallMastery === null}>
+                {overview.overallMastery === null ? '—' : masteryPercent(overview.overallMastery)}
+              </span>
               <i>{Math.round(overview.overallConfidence * 100)}%</i>
             </div>
             <div>
@@ -170,7 +172,7 @@ export function KnowledgeProfile(): React.JSX.Element {
                     type="button"
                   >
                     <span>{domainLabel(domain.domain)}</span>
-                    <b>{masteryPercent(domain.mastery)}</b>
+                    <b data-empty={domain.mastery === null}>{masteryPercent(domain.mastery)}</b>
                     <i style={{ width: `${domain.mastery ?? 0}%` }} />
                   </button>
                 ))}

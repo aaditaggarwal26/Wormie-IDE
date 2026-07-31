@@ -1,4 +1,10 @@
 import { z } from 'zod'
+import { normalizeConceptTerm } from '../mastery/catalog'
+
+/** Answer formats a single-correct-option question can honestly claim. */
+export const LEARNING_QUESTION_TYPES = ['multiple_choice', 'true_false', 'predict_behavior', 'spot_the_bug'] as const
+export const DEFAULT_LEARNING_QUESTION_TYPE = 'multiple_choice'
+export const DEFAULT_LEARNING_DIFFICULTY = 'medium'
 
 export const learningDraftSchema = z.object({
   concepts: z.array(z.object({
@@ -10,17 +16,36 @@ export const learningDraftSchema = z.object({
   lessonSummary: z.string().min(1).max(2400),
   quiz: z.array(z.object({
     prompt: z.string().min(1).max(600),
-    options: z.array(z.string().min(1).max(300)).min(3).max(5),
+    options: z.array(z.string().min(1).max(300)).min(2).max(5),
     correctOption: z.number().int().min(0).max(4),
-    explanation: z.string().min(1).max(600)
+    explanation: z.string().min(1).max(600),
+    // Optional/defaulted on purpose: weaker models still return the old four-field shape.
+    conceptId: z.string().min(1).max(100).optional(),
+    difficulty: z.enum(['easy', 'medium', 'hard']).default(DEFAULT_LEARNING_DIFFICULTY),
+    type: z.enum(LEARNING_QUESTION_TYPES).default(DEFAULT_LEARNING_QUESTION_TYPE)
   })).min(3).max(5)
 }).superRefine((value, context) => {
+  const conceptNames = new Set(value.concepts.map((concept) => normalizeConceptTerm(concept.name)))
   value.quiz.forEach((question, index) => {
     if (question.correctOption >= question.options.length) {
       context.addIssue({
         code: 'custom',
         message: 'The correct option must refer to an available answer.',
         path: ['quiz', index, 'correctOption']
+      })
+    }
+    if (question.type === 'true_false' ? question.options.length !== 2 : question.options.length < 3) {
+      context.addIssue({
+        code: 'custom',
+        message: 'True/false questions need exactly two options; every other question needs at least three.',
+        path: ['quiz', index, 'options']
+      })
+    }
+    if (question.conceptId && !conceptNames.has(normalizeConceptTerm(question.conceptId))) {
+      context.addIssue({
+        code: 'custom',
+        message: 'Question concept must be one of the lesson concepts.',
+        path: ['quiz', index, 'conceptId']
       })
     }
   })

@@ -16,4 +16,13 @@ describe('prerequisite quiz mastery integration', () => {
       answers: [expect.objectContaining({ conceptId: 'ipc.validation', score: 1 }), expect.objectContaining({ conceptId: 'electron.process-model', score: 0 })]
     }))
   })
+
+  it('drops unlabelled questions instead of guessing a concept', () => {
+    const recordAssessment = vi.fn(() => ({ acceptedEvidenceIds: [], conceptIds: [] }))
+    recordPrerequisiteQuizEvidence({ recordAssessment }, 'session-2', 1, {
+      score: 0, passed: false,
+      feedback: [{ questionId: 'q1', correct: false, explanation: 'Review' }]
+    }, [{ questionId: 'q1', correctOption: 0, explanation: 'Review' }])
+    expect(recordAssessment).not.toHaveBeenCalled()
+  })
 })

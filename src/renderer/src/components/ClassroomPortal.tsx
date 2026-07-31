@@ -1,8 +1,10 @@
 import { useEffect, useMemo, useState } from 'react'
 import { AnimatePresence, motion } from 'framer-motion'
 import { ArrowLeft, BarChart3, BookOpenCheck, BrainCircuit, CheckCircle2, Clipboard, Clock3, Coins, Download, DoorOpen, FileCode2, FolderInput, GraduationCap, Link2, LogOut, MessageSquareText, Plus, RefreshCw, RotateCw, Send, UserMinus, UserRoundPlus, UsersRound, X } from 'lucide-react'
-import type { AssignmentSubmission, AssignmentWorkspaceState, Classroom, ClassroomAiAnalyticsSnapshot, ClassroomAssignmentProgressSnapshot, ClassroomAssignmentStudentProgress, ClassroomCreateRequest, ClassroomMasterySnapshot, ClassroomUpdateRequest, CloudUser, WorkspaceSnapshot } from '@shared/contracts'
+import { CLASSROOM_PASS_SCORE, type AssignmentSubmission, type AssignmentWorkspaceState, type Classroom, type ClassroomAiAnalyticsSnapshot, type ClassroomAssignmentProgressSnapshot, type ClassroomAssignmentStudentProgress, type ClassroomCreateRequest, type ClassroomMasteryConcept, type ClassroomMasteryEvent, type ClassroomMasterySnapshot, type ClassroomUpdateRequest, type CloudUser, type WorkspaceSnapshot } from '@shared/contracts'
 import { classroomTabsForRole, groupClassrooms, summarizeClassroomAnalytics, validClassroomTab } from '../classrooms/classroomPortalModel'
+import { BAND_LABELS, BAND_ORDER, masteryBand, rankStudentsByNeed, summarizeCohort, THIN_EVIDENCE_ATTEMPTS } from './classroomMasteryModel'
+import type { CohortSummary, MasteryBand, StudentRollup } from './classroomMasteryModel'
 import type { ClassroomPortalTab } from '../navigation/applicationMode'
 import { BrandLogo } from './BrandLogo'
 
@@ -294,22 +296,97 @@ function ClassroomSettings(props: ClassroomPortalProps & { classroom: Classroom 
 }
 
 function MasteryTab(props: ClassroomPortalProps & { classroom: Classroom }): React.JSX.Element {
-  const visibleStudentIds = [...new Set([...(props.mastery?.concepts.map((item) => item.studentId) ?? []), ...(props.mastery?.events.map((item) => item.studentId) ?? [])])]
+  const isTeacher = props.classroom.role === 'teacher'
+  const [view, setView] = useState<'cohort' | 'student'>('cohort')
   const [selectedStudentId, setSelectedStudentId] = useState<string | null>(null)
-  const effectiveStudentId = selectedStudentId && visibleStudentIds.includes(selectedStudentId) ? selectedStudentId : visibleStudentIds[0] ?? null
-  const memberName = (studentId: string) => props.classroom.members.find((member) => member.userId === studentId)?.displayName ?? 'Student'
-  const concepts = props.mastery?.concepts.filter((item) => item.studentId === effectiveStudentId) ?? []
-  const events = props.mastery?.events.filter((item) => item.studentId === effectiveStudentId) ?? []
-  const average = concepts.length ? Math.round(concepts.reduce((total, concept) => total + concept.mastery, 0) / concepts.length) : 0
+  const summary = useMemo(() => summarizeCohort(props.mastery, props.classroom.members, Date.now()), [props.mastery, props.classroom.members])
+  const ranked = useMemo(() => rankStudentsByNeed(summary.students, summary.conceptsInPlay), [summary])
+  const withEvidence = summary.students.filter((student) => student.conceptsCovered > 0 || student.checks > 0)
+  const effectiveStudentId = summary.students.some((student) => student.studentId === selectedStudentId) ? selectedStudentId : withEvidence[0]?.studentId ?? summary.students[0]?.studentId ?? null
+  const selectedStudent = summary.students.find((student) => student.studentId === effectiveStudentId) ?? null
+  const openStudent = (studentId: string) => { setSelectedStudentId(studentId); setView('student') }
+
+  const pending = props.mastery?.pendingSyncCount ?? 0
+  const pendingNotice = pending > 0 ? <div className="portal-sync-notice">{pending} check{pending === 1 ? '' : 's'} recorded on this device {pending === 1 ? 'is' : 'are'} still waiting to reach the classroom.</div> : null
 
   if (props.masteryBusy && !props.mastery) return <div className="portal-mastery-state"><RefreshCw className="spin" size={22} /><p>Loading classroom mastery...</p></div>
-  if (!props.mastery || visibleStudentIds.length === 0) return <div className="portal-mastery-state"><BrainCircuit size={24} /><h2>No mastery activity yet.</h2><p>Completed classroom understanding checks will appear here.</p></div>
+  if (!props.mastery || (summary.activeStudents === 0 && summary.students.length === 0)) return <div className="portal-mastery-state">{pendingNotice}<BrainCircuit size={24} /><h2>No mastery activity yet.</h2><p>Completed understanding checks appear here once a student device syncs them.</p></div>
 
-  return <div className="portal-mastery">
-    {props.mastery.pendingSyncCount > 0 && <div className="portal-sync-notice">{props.mastery.pendingSyncCount} local mastery event{props.mastery.pendingSyncCount === 1 ? '' : 's'} waiting to sync.</div>}
-    {props.classroom.role === 'teacher' && <aside className="portal-mastery-students"><span>Students</span>{visibleStudentIds.map((studentId) => <button aria-current={effectiveStudentId === studentId ? 'true' : undefined} key={studentId} onClick={() => setSelectedStudentId(studentId)} type="button"><b>{memberName(studentId)}</b><small>{props.mastery!.concepts.filter((item) => item.studentId === studentId).length} concepts</small></button>)}</aside>}
-    <section className="portal-mastery-detail"><header><div><span className="portal-overline">Classroom mastery</span><h2>{memberName(effectiveStudentId!)}</h2></div><strong>{average}<small>%</small></strong></header><div className="portal-mastery-concepts">{concepts.length ? concepts.map((concept) => <article key={concept.conceptId}><div><b>{concept.conceptName}</b><small>{concept.correct} correct across {concept.attempts} attempts</small></div><span>{concept.mastery}%</span><i><em style={{ width: `${concept.mastery}%` }} /></i></article>) : <p>No concept evidence yet.</p>}</div><div className="portal-mastery-events"><h3>Recent checks</h3>{events.map((event) => <article key={`${event.quizId}:${event.attempt}`}><CheckCircle2 data-passed={event.passed} size={15} /><div><b>{event.title}</b><time>{new Date(event.completedAt).toLocaleString()}</time></div><strong>{event.score}%</strong></article>)}</div></section>
+  const showCohort = isTeacher && view === 'cohort'
+  return <div className="portal-mastery-shell">
+    {pendingNotice}
+    <p className="portal-mastery-note">Every score is the student's own learner-model mastery for that catalog concept, re-projected when their device syncs. A check counts as passed at {CLASSROOM_PASS_SCORE}% or higher.</p>
+    {isTeacher && <nav aria-label="Mastery view" className="portal-mastery-switch">
+      <button aria-pressed={view === 'cohort'} onClick={() => setView('cohort')} type="button"><UsersRound size={13} /> Whole class</button>
+      <button aria-pressed={view === 'student'} onClick={() => setView('student')} type="button"><BrainCircuit size={13} /> One student</button>
+    </nav>}
+    {showCohort
+      ? <CohortMastery onOpenStudent={openStudent} ranked={ranked} summary={summary} />
+      : <div className="portal-mastery">
+        {isTeacher && <aside className="portal-mastery-students"><span>Students</span>{ranked.map((student) => <button aria-current={effectiveStudentId === student.studentId ? 'true' : undefined} key={student.studentId} onClick={() => setSelectedStudentId(student.studentId)} type="button"><b>{student.name}</b><small>{student.mastery === null ? 'No evidence' : `${student.mastery}% / ${student.conceptsCovered} concept${student.conceptsCovered === 1 ? '' : 's'}`}</small></button>)}</aside>}
+        <StudentMasteryDetail concepts={props.mastery.concepts.filter((item) => item.studentId === effectiveStudentId)} conceptsInPlay={summary.conceptsInPlay} events={props.mastery.events.filter((item) => item.studentId === effectiveStudentId)} student={selectedStudent} />
+      </div>}
   </div>
+}
+
+function bandBar(bands: Record<MasteryBand, number>, total: number): React.JSX.Element {
+  return <i className="portal-band-bar">{BAND_ORDER.map((band) => bands[band] > 0 && <em data-band={band} key={band} style={{ width: `${(bands[band] / total) * 100}%` }} title={`${bands[band]} ${BAND_LABELS[band].toLowerCase()}`} />)}</i>
+}
+
+function CohortMastery({ onOpenStudent, ranked, summary }: { onOpenStudent: (studentId: string) => void; ranked: StudentRollup[]; summary: CohortSummary }): React.JSX.Element {
+  const assessedStudents = summary.activeStudents
+  const trendChecks = summary.trend.reduce((total, point) => total + point.checks, 0)
+  return <div className="portal-cohort">
+    <section className="portal-cohort-cards" aria-label="Cohort mastery summary">
+      <article><span>Class mastery</span><strong>{summary.classMastery === null ? '—' : `${summary.classMastery}%`}</strong><small>{summary.attempts} attempt{summary.attempts === 1 ? '' : 's'} across {assessedStudents} student{assessedStudents === 1 ? '' : 's'}</small></article>
+      <article><span>Concepts in play</span><strong>{summary.conceptsInPlay}</strong><small>Concepts anyone has been assessed on</small></article>
+      <article data-alert={summary.silentStudents > 0 ? 'true' : undefined}><span>No evidence yet</span><strong>{summary.silentStudents}</strong><small>of {summary.students.length} enrolled student{summary.students.length === 1 ? '' : 's'}</small></article>
+      <article><span>Student spread</span><strong>{summary.bands.weak + summary.bands.developing}<small> / {assessedStudents}</small></strong><small>Below proficient (70%)</small></article>
+    </section>
+
+    <section className="portal-cohort-panel">
+      <header><div><span className="portal-overline">Reteach first</span><h3>Weakest concepts across the class</h3></div><small>Attempts-weighted</small></header>
+      {summary.concepts.length === 0 ? <p className="portal-cohort-empty">No concept evidence yet.</p> : <div className="portal-cohort-concepts">{summary.concepts.map((concept) => <article key={concept.conceptId}>
+        <div><b>{concept.conceptName}</b><small>{concept.studentCount} student{concept.studentCount === 1 ? '' : 's'} · {concept.attempts} attempt{concept.attempts === 1 ? '' : 's'}{concept.accuracy === null ? '' : ` · ${concept.accuracy}% correct`}{concept.thinEvidence ? ' · thin evidence' : ''}</small></div>
+        <span data-band={masteryBand(concept.mastery)}>{concept.mastery}%</span>
+        {bandBar(concept.bands, concept.studentCount)}
+        <small className="portal-cohort-split">{BAND_ORDER.filter((band) => concept.bands[band] > 0).map((band) => `${concept.bands[band]} ${BAND_LABELS[band].toLowerCase()}`).join(' · ')}</small>
+      </article>)}</div>}
+    </section>
+
+    <div className="portal-cohort-grid">
+      <section className="portal-cohort-panel">
+        <header><div><span className="portal-overline">Check in with</span><h3>Students falling behind</h3></div><small>Score and coverage</small></header>
+        <div className="portal-cohort-students">{ranked.map((student) => <button key={student.studentId} onClick={() => onOpenStudent(student.studentId)} type="button">
+          <span><b>{student.name}</b><small>{student.conceptsCovered} of {summary.conceptsInPlay} concept{summary.conceptsInPlay === 1 ? '' : 's'} · {student.attempts} attempt{student.attempts === 1 ? '' : 's'}{student.daysSinceActivity === null ? '' : ` · ${student.daysSinceActivity === 0 ? 'active today' : `${student.daysSinceActivity}d since activity`}`}</small></span>
+          <strong data-band={student.mastery === null ? undefined : masteryBand(student.mastery)}>{student.mastery === null ? '—' : `${student.mastery}%`}</strong>
+        </button>)}</div>
+      </section>
+
+      <section className="portal-cohort-panel">
+        <header><div><span className="portal-overline">Last {summary.trend.length} weeks</span><h3>Understanding check scores</h3></div><small>{trendChecks} check{trendChecks === 1 ? '' : 's'}</small></header>
+        {trendChecks === 0 ? <p className="portal-cohort-empty">No checks recorded in this window.</p> : <div className="portal-cohort-trend">{summary.trend.map((point) => <div key={point.startedAt}>
+          <i><em style={{ height: `${point.averageScore ?? 0}%` }} data-band={point.averageScore === null ? undefined : masteryBand(point.averageScore)} /></i>
+          <b>{point.averageScore === null ? '—' : `${point.averageScore}%`}</b>
+          <small>{new Date(point.startedAt).toLocaleDateString(undefined, { month: 'short', day: 'numeric' })}</small>
+          <small>{point.checks === 0 ? 'no checks' : `${point.checks} check${point.checks === 1 ? '' : 's'} · ${point.students} student${point.students === 1 ? '' : 's'}`}</small>
+        </div>)}</div>}
+      </section>
+    </div>
+  </div>
+}
+
+function StudentMasteryDetail({ concepts, conceptsInPlay, events, student }: {
+  concepts: ClassroomMasteryConcept[]
+  conceptsInPlay: number
+  events: ClassroomMasteryEvent[]
+  student: StudentRollup | null
+}): React.JSX.Element {
+  return <section className="portal-mastery-detail">
+    <header><div><span className="portal-overline">Classroom mastery</span><h2>{student?.name ?? 'Student'}</h2><small>{student && student.mastery !== null ? `${student.attempts} attempt${student.attempts === 1 ? '' : 's'} across ${student.conceptsCovered} of ${conceptsInPlay} concept${conceptsInPlay === 1 ? '' : 's'}` : 'No evidence recorded yet'}</small></div><strong>{student?.mastery === null || !student ? '—' : <>{student.mastery}<small>%</small></>}</strong></header>
+    <div className="portal-mastery-concepts">{concepts.length ? [...concepts].sort((left, right) => left.mastery - right.mastery).map((concept) => <article key={concept.conceptId}><div><b>{concept.conceptName}</b><small>{concept.correct} correct across {concept.attempts} attempt{concept.attempts === 1 ? '' : 's'}{concept.attempts < THIN_EVIDENCE_ATTEMPTS ? ' · thin evidence' : ''}</small></div><span data-band={masteryBand(concept.mastery)}>{concept.mastery}%</span><i><em data-band={masteryBand(concept.mastery)} style={{ width: `${concept.mastery}%` }} /></i></article>) : <p className="portal-cohort-empty">No concept evidence yet.</p>}</div>
+    <div className="portal-mastery-events"><h3>Recent checks</h3>{events.length ? events.map((event) => <article key={`${event.quizId}:${event.attempt}`}><CheckCircle2 aria-label={event.passed ? `Scored ${CLASSROOM_PASS_SCORE}% or higher` : `Scored below ${CLASSROOM_PASS_SCORE}%`} data-passed={event.passed} size={15} /><div><b>{event.title}</b><time>{new Date(event.completedAt).toLocaleString()} · attempt {event.attempt}</time></div><strong>{event.score}%</strong></article>) : <p className="portal-cohort-empty">No checks in the synced window.</p>}</div>
+  </section>
 }
 
 function formatCount(value: number): string {

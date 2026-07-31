@@ -1,11 +1,12 @@
 import type { KnowledgeMastery, LearningAward, MasteryEvidence, MasteryProfile } from '../../shared/contracts'
-import { resolveConcept, registerCustomConcept } from './catalog'
+import { CATALOG_VERSION, resolveConcept, registerCustomConcept } from './catalog'
 import { applyEvidence, createEmptyMasteryProfile } from './model'
 import type { MasteryState } from './repository'
 import { createDefaultPersonalization } from './personalization'
 import { createEmptyGamification } from './gamification'
 
-export const MASTERY_SCHEMA_VERSION = 2
+/** Bump whenever stored evidence or a derived projection changes shape or meaning: it forces one rebuild. */
+export const MASTERY_SCHEMA_VERSION = 3
 const sources = new Set(['prerequisite_quiz', 'change_understanding', 'review', 'challenge', 'assignment', 'classroom_assessment', 'teacher_assessment', 'test_out', 'legacy_import'])
 const formats = new Set(['multiple_choice', 'multiple_select', 'true_false', 'predict_behavior', 'spot_the_bug', 'short_answer', 'code_ordering', 'challenge', 'teacher_review', 'legacy_summary'])
 
@@ -28,25 +29,67 @@ function normalizedEvidence(value: unknown): MasteryEvidence | null {
   }
 }
 
-function restoreProfile(value: unknown, now: string): MasteryProfile {
+const isRecord = (value: unknown): value is Record<string, unknown> => Boolean(value) && typeof value === 'object' && !Array.isArray(value)
+
+/**
+ * Authoritative rebuild of every derived projection from the raw evidence, for stored state written by an
+ * older schema (or too damaged to trust). Costs O(evidence^2) because `applyEvidence` re-projects the whole
+ * concept per item, so it may only run on a version change — never on the steady-state write path.
+ *
+ * Replay is chronological and each item is applied as-of its OWN `occurredAt`, not wall-clock now: a rebuild
+ * has to reproduce the history that was actually recorded. Stamping with `now` collapsed every scoreHistory
+ * point onto the moment of the rebuild, which flattened every trend line to a single instant.
+ */
+function restoreProfile(value: unknown): MasteryProfile {
   let profile = createEmptyMasteryProfile()
-  if (!value || typeof value !== 'object') return profile
-  const rawEvidence = (value as { evidence?: unknown }).evidence
-  if (!rawEvidence || typeof rawEvidence !== 'object') return profile
-  for (const candidate of Object.values(rawEvidence)) {
-    const evidence = normalizedEvidence(candidate)
-    if (evidence) profile = applyEvidence(profile, evidence, now)
-  }
+  if (!isRecord(value) || !isRecord(value.evidence)) return profile
+  const items = Object.values(value.evidence).map(normalizedEvidence).filter((item): item is MasteryEvidence => item !== null)
+  items.sort((left, right) => left.occurredAt.localeCompare(right.occurredAt) || left.id.localeCompare(right.id))
+  for (const evidence of items) profile = applyEvidence(profile, evidence, evidence.occurredAt)
   return profile
+}
+
+/**
+ * The invariant `applyEvidence` maintains: the concepts map keys exactly the concepts the evidence references,
+ * and every projection was derived by the catalog we are running. Violated only by a stale catalog or by state
+ * that skipped `applyEvidence`, and a rebuild is the only thing that can repair either. Costs one pass over
+ * evidence (0.1ms at three years' worth), which is what lets the write path decide without re-deriving.
+ */
+export function profileNeedsRebuild(profile: MasteryProfile): boolean {
+  const referenced = new Set(Object.values(profile.evidence).map((item) => item.conceptId))
+  if (referenced.size !== Object.keys(profile.concepts).length) return true
+  return [...referenced].some((id) => profile.concepts[id]?.canonicalVersion !== CATALOG_VERSION)
+}
+
+/**
+ * Current-schema state: validate the stored evidence and keep the cached projections and their scoreHistory
+ * as written. O(evidence), no re-projection — `MasteryService.liveConcepts` re-projects at read time anyway,
+ * so the only thing a rebuild would add here is the history it destroys.
+ *
+ * Returns null on anything it cannot vouch for so the caller falls back to the full rebuild: a migration that
+ * wrongly runs is a slow startup, one that wrongly skips is corrupt student data.
+ */
+function carryProfile(value: unknown): MasteryProfile | null {
+  if (!isRecord(value) || !isRecord(value.evidence) || !isRecord(value.concepts)) return null
+  const profile = createEmptyMasteryProfile()
+  for (const candidate of Object.values(value.evidence)) {
+    const evidence = normalizedEvidence(candidate)
+    if (!evidence) return null
+    profile.evidence[evidence.id] = evidence
+    profile.dedupeKeys[evidence.dedupeKey] = evidence.id
+  }
+  profile.concepts = value.concepts as MasteryProfile['concepts']
+  return profileNeedsRebuild(profile) ? null : profile
 }
 
 export type LegacyMasteryInput = Pick<KnowledgeMastery, 'conceptId' | 'name' | 'mastery' | 'attempts' | 'correct' | 'updatedAt' | 'evidenceQuizIds'>
 
 export function migrateMasteryState(raw: unknown, legacy: LegacyMasteryInput[] = [], now = new Date().toISOString(), deviceId = 'device-local'): MasteryState {
-  const candidate = raw && typeof raw === 'object' ? raw as { deviceId?: unknown; updatedAt?: unknown; profile?: unknown; reviews?: unknown; misconceptions?: unknown; personalization?: unknown; goals?: unknown; gamification?: unknown; sync?: unknown } : {}
+  const candidate = raw && typeof raw === 'object' ? raw as { schemaVersion?: unknown; deviceId?: unknown; updatedAt?: unknown; profile?: unknown; reviews?: unknown; misconceptions?: unknown; personalization?: unknown; goals?: unknown; gamification?: unknown; sync?: unknown } : {}
   const rawSync = candidate.sync && typeof candidate.sync === 'object' ? candidate.sync as { accountUserId?: unknown; revision?: unknown; remoteUpdatedAt?: unknown; lastSyncedAt?: unknown; pending?: unknown; lastError?: unknown } : {}
   const isoOrNull = (value: unknown) => typeof value === 'string' && Number.isFinite(Date.parse(value)) ? new Date(value).toISOString() : null
-  let profile = restoreProfile(candidate.profile, now)
+  // Anything without the current version — including state written before the field existed (NaN) — rebuilds.
+  let profile = (candidate.schemaVersion === MASTERY_SCHEMA_VERSION ? carryProfile(candidate.profile) : null) ?? restoreProfile(candidate.profile)
   for (const item of legacy) {
     if (!item || typeof item !== 'object') continue
     const concept = resolveConcept(String(item.conceptId ?? '')) ?? resolveConcept(String(item.name ?? '')) ?? registerCustomConcept(String(item.name ?? item.conceptId ?? 'Legacy concept'))
@@ -59,7 +102,7 @@ export function migrateMasteryState(raw: unknown, legacy: LegacyMasteryInput[] =
         conceptId: concept.id, source: 'legacy_import', assessmentId: String(quizId).slice(0, 200),
         questionId: 'legacy-summary', independenceGroup: `legacy:${concept.id}`, attempt: 1,
         score: Math.max(0, Math.min(1, Number(item.mastery) / 100 || 0)), difficulty: 'medium', format: 'legacy_summary', occurredAt
-      }, now)
+      }, occurredAt)
     }
   }
   const objectOrEmpty = <T>(value: unknown): Record<string, T> => value && typeof value === 'object' && !Array.isArray(value) ? value as Record<string, T> : {}

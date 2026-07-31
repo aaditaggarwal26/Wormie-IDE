@@ -161,11 +161,25 @@ export class UnderstandingGateService {
       weakConceptIds,
       remediation
     }
+    // A regenerated check on a change you already attempted is not attempt 1. Gates are keyed by quiz id, so
+    // without this every "Generate a fresh check" mints a brand-new independence group and re-enters mastery as
+    // first-exposure evidence — three failures then ten regenerations used to read the same as ten clean passes.
+    // Scoped to changeId + source, not fingerprint: editing one character of the diff must not reset the count.
+    // ponytail: gate storage keeps the 50 most recent gates, so this undercounts past ~50 regenerations of one
+    // change — by which point the retry penalty has already floored those attempts at zero and the farmer has
+    // deposited 50 worthless evidence items, so the reset buys nothing. Move to a per-change counter if that changes.
+    // Only ABANDONED gates count. A gate the student eventually passed already recorded its own struggle at the
+    // attempt it took, so re-counting it here would charge honest work twice — and on the git path, where many
+    // commits can share a changeId, it made a student's mastery fall as they wrote more correct first-try code.
+    const priorAttempts = Object.values(state.gates)
+      .filter((other) => other.quiz.id !== gate.quiz.id && other.quiz.changeId === gate.quiz.changeId && other.quiz.source === gate.quiz.source)
+      .filter((other) => other.state !== 'passed' && other.state !== 'bypassed')
+      .reduce((sum, other) => sum + other.attempt, 0)
     this.mastery?.recordAssessment({
       source: 'change_understanding',
       assessmentId: gate.quiz.id,
       sessionId: gate.quiz.changeId,
-      attempt,
+      attempt: priorAttempts + attempt,
       answers: gate.privateQuestions.map((question) => {
         const item = feedback.find((entry) => entry.questionId === question.id)
         return {

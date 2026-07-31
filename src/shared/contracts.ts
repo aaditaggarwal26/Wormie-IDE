@@ -1078,6 +1078,19 @@ export type ClassroomAssignmentProgressSnapshot = {
   entries: ClassroomAssignmentStudentProgress[]
 }
 
+/**
+ * A synced classroom check counts as passed at or above this score. Local evidence stores a score per
+ * question, not the gate's own passing mark, so the classroom write path applies this bar and the portal
+ * labels it rather than implying the student's gate said "passed".
+ */
+export const CLASSROOM_PASS_SCORE = 80
+
+/**
+ * Teacher-facing mastery, written by the student's device from its own learner model: `conceptId` is a
+ * catalog concept id and `mastery` is that model's projection — the same number the student sees. The
+ * understanding gate's separate per-area score is a local gating heuristic and never reaches this table.
+ * `attempts`/`correct` are answered questions, retries included, so `correct / attempts` is plain accuracy.
+ */
 export type ClassroomMasteryConcept = {
   studentId: string
   conceptId: string

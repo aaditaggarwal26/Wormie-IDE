@@ -24,8 +24,10 @@ export function schemaSummary(kind: ModelOperation): string {
     return `{
   "concepts": [{ "name": string, "whyItMatters": string, "mentalModel": string, "commonMistake": string }],
   "lessonSummary": string,
-  "quiz": [{ "prompt": string, "options": [string, string, string], "correctOption": integer, "explanation": string }]
-}`
+  "quiz": [{ "prompt": string, "options": [string, string, string], "correctOption": integer, "explanation": string, "conceptId"?: string, "difficulty"?: "easy" | "medium" | "hard", "type"?: "multiple_choice" | "true_false" | "predict_behavior" | "spot_the_bug" }]
+}
+Set "conceptId" to the exact "name" of the concept above that the question tests.
+Label "difficulty" and "type" honestly; "true_false" questions must supply exactly two options.`
   }
 
   if (kind === 'proposal') return `{

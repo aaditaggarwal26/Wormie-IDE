@@ -19,6 +19,15 @@ describe('spaced reviews', () => {
     expect(failed.lastOutcome).toBe('failed')
   })
 
+  it('caps growth so a long passing streak cannot overflow the date range', () => {
+    let state = scheduleReview(null, { score: 1, confidence: 0.9, occurredAt: NOW })
+    for (let pass = 1; pass <= 30; pass += 1) {
+      state = scheduleReview(state, { score: 1, confidence: 0.9, occurredAt: state.nextReviewAt })
+      expect(state.intervalDays).toBeLessThanOrEqual(180)
+      expect(Number.isFinite(Date.parse(state.nextReviewAt))).toBe(true)
+    }
+  })
+
   it('calculates deterministic overdue forgotten-topic risk', () => {
     const review = scheduleReview(null, { score: 1, confidence: 0.5, occurredAt: NOW })
     expect(forgottenTopicRisk(review, review.nextReviewAt).risk).toBeLessThan(forgottenTopicRisk(review, '2026-08-19T12:00:00.000Z').risk)

@@ -26,6 +26,7 @@ import { validateAssignmentSubmission } from '../assignments/submission'
 import { isStudentWorkspaceRoot } from '../assignments/studentWorkspace'
 import { assignmentBucket, assignmentSubmissionBucket, supabasePublishableKey, supabaseUrl } from './config'
 import { inviteCodeFrom } from './invite'
+import { buildMasteryEvents, MasterySyncQueue, readMasteryProfile } from './masterySync'
 import { SecureAuthStorage } from './secureAuthStorage'
 
 const maxCloudPackageBytes = 40 * 1024 * 1024
@@ -188,6 +189,10 @@ export function registerCloudHandlers(
     }
   })
   const preferences = new Store<{ offline?: boolean }>({ name: 'cloud-preferences' })
+  const masterySyncStore = new Store({ name: 'classroom-mastery-sync' })
+  const masteryQueue = new MasterySyncQueue(masterySyncStore)
+  const masteryMarksSchema = z.record(z.string(), z.string())
+  const masterySyncIntervalMs = 5 * 60_000
 
   function assertTrusted(event: IpcMainInvokeEvent): void {
     if (!isTrustedSender(event)) throw new Error('Cloud access was denied for this window.')
@@ -195,6 +200,42 @@ export function registerCloudHandlers(
 
   function isOffline(): boolean {
     return preferences.get('offline') === true
+  }
+
+  /**
+   * Queues every local assessment the student has not sent to each classroom they are enrolled in, then
+   * flushes the queue through record_classroom_mastery_event. Building and sending are separate on purpose:
+   * an offline or signed-out session still queues nothing new (no membership list) but never drops what is
+   * already queued, and a failed send stays queued for the next call.
+   */
+  async function syncClassroomMastery(): Promise<number> {
+    if (isOffline()) return masteryQueue.pendingCount()
+    const session = await client.auth.getUser()
+    const studentId = session.data.user?.id
+    if (!studentId) return masteryQueue.pendingCount()
+    const profile = readMasteryProfile()
+    if (profile) {
+      const memberships = await client.from('classroom_members').select('classroom_id').eq('user_id', studentId).eq('role', 'student')
+      if (!memberships.error) {
+        const marks = masteryMarksSchema.safeParse(masterySyncStore.get('marks')).data ?? {}
+        const now = new Date().toISOString()
+        const next = { ...marks }
+        for (const row of z.array(z.object({ classroom_id: z.uuid() })).parse(memberships.data ?? [])) {
+          const since = marks[row.classroom_id] ?? null
+          for (const masteryEvent of buildMasteryEvents(profile, { classroomId: row.classroom_id, studentId, since, now })) {
+            masteryQueue.enqueue(masteryEvent)
+            // The mark advances at queue time, not at send time: the queue itself owns the retry.
+            if (!next[row.classroom_id] || masteryEvent.completedAt > next[row.classroom_id]) next[row.classroom_id] = masteryEvent.completedAt
+          }
+        }
+        masterySyncStore.set('marks', next)
+      }
+    }
+    await masteryQueue.flush(async (masteryEvent) => {
+      const { error } = await client.rpc('record_classroom_mastery_event', { event_payload: masteryEvent })
+      if (error) throw cleanError(error, 'Could not sync mastery evidence.')
+    })
+    return masteryQueue.pendingCount()
   }
 
   async function requireUser(): Promise<{ id: string; email: string }> {
@@ -303,6 +344,8 @@ export function registerCloudHandlers(
     const { data, error } = await client.auth.signInWithPassword(credentials)
     if (error) throw authError(error, 'sign-in')
     preferences.delete('offline')
+    // Anything recorded while signed out or offline drains here.
+    void syncClassroomMastery().catch(() => undefined)
     return authState(data.user)
   })
 
@@ -343,6 +386,7 @@ export function registerCloudHandlers(
 
   ipcMain.handle(IPC_CHANNELS.cloudListClassrooms, async (event): Promise<Classroom[]> => {
     assertTrusted(event)
+    void syncClassroomMastery().catch(() => undefined)
     return listClassrooms()
   })
 
@@ -409,12 +453,12 @@ export function registerCloudHandlers(
     return listClassrooms(user)
   })
 
-  // ponytail: teacher analytics read directly from Supabase; the student-side sync queue that
-  // upstream flushed before reading isn't wired in this fork, so pendingSyncCount is always 0.
   ipcMain.handle(IPC_CHANNELS.cloudListClassroomMastery, async (event, classroomId: string): Promise<ClassroomMasterySnapshot> => {
     assertTrusted(event)
     const id = z.uuid().parse(classroomId)
     await requireUser()
+    // Send this device's own evidence first so a student reading the tab sees their own work land.
+    await syncClassroomMastery().catch(() => undefined)
     const [masteryResult, eventsResult] = await Promise.all([
       client.from('classroom_mastery').select('classroom_id,student_id,concept_id,concept_name,mastery,attempts,correct,updated_at').eq('classroom_id', id).order('updated_at', { ascending: false }),
       client.from('classroom_mastery_events').select('student_id,assignment_id,quiz_id,attempt,score,passed,title,completed_at').eq('classroom_id', id).order('completed_at', { ascending: false }).limit(100)
@@ -442,7 +486,7 @@ export function registerCloudHandlers(
         title: row.title,
         completedAt: row.completed_at
       })),
-      pendingSyncCount: 0
+      pendingSyncCount: masteryQueue.pendingCount(id)
     }
   })
 
@@ -647,4 +691,8 @@ export function registerCloudHandlers(
       await fs.rm(temporaryDirectory, { recursive: true, force: true }).catch(() => undefined)
     }
   })
+
+  // A student who never opens the classroom portal still reports in, and a queue that failed while
+  // the network was down drains without needing the user to do anything.
+  setInterval(() => void syncClassroomMastery().catch(() => undefined), masterySyncIntervalMs).unref()
 }

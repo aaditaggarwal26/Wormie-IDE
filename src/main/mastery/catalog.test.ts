@@ -23,6 +23,11 @@ describe('canonical mastery catalog', () => {
     expect(first.id).toBe(second.id)
     expect(first.domain).toBe('custom')
     expect(first.active).toBe(true)
+    // A minted id has to stay resolvable, otherwise every later read of that concept fails to find it.
+    expect(resolveConcept(first.id)).toBe(first)
+    expect(resolveConcept('Vector Clocks')).toBe(first)
+    expect(second).toBe(first)
+    expect(resolveConcept('custom.000000000000')).toBeNull()
   })
 
   it('rejects duplicate IDs, ambiguous aliases, and missing prerequisite references', () => {

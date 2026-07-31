@@ -23,8 +23,12 @@ export function validateRepositoryPaths(repositoryRoot: string, rawPaths: unknow
   })
 }
 
-function changeIdForRepository(repositoryRoot: string): string {
-  return `git:${createHash('sha256').update(path.resolve(repositoryRoot).toLowerCase()).digest('hex').slice(0, 24)}`
+// Keyed on the staged file set, not just the repository: mastery treats a changeId as "the same piece of work",
+// so a repository-wide id made every commit a student ever wrote look like one endlessly-retried change.
+// Paths rather than patch content, so editing a line inside the same staged files still counts as the same change.
+function changeIdForStagedFiles(repositoryRoot: string, filePaths: string[]): string {
+  const scope = `${path.resolve(repositoryRoot).toLowerCase()}\n${[...filePaths].sort().join('\n')}`
+  return `git:${createHash('sha256').update(scope).digest('hex').slice(0, 24)}`
 }
 
 function splitPatchByPath(patch: string, filePath: string): string {
@@ -59,7 +63,7 @@ export function buildStagedChangeInput(repositoryRoot: string, numstat: string, 
       patch: stat.binary ? undefined : splitPatchByPath(patchText, filePath)
     }
   }).filter((file) => file.path)
-  return { id: changeIdForRepository(repositoryRoot), source: 'git_commit', title: 'Staged changes', files }
+  return { id: changeIdForStagedFiles(repositoryRoot, files.map((file) => file.path)), source: 'git_commit', title: 'Staged changes', files }
 }
 
 export function validateCommitMessage(rawMessage: string): string {

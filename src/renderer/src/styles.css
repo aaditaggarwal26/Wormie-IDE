@@ -1002,9 +1002,58 @@ body[data-resize-orientation="horizontal"], body[data-resize-orientation="horizo
 .portal-mastery-state, .portal-empty { display: flex; flex-direction: column; gap: 10px; align-items: center; justify-content: center; min-height: 40vh; color: var(--muted); text-align: center; }
 .portal-mastery-state h2, .portal-empty h1 { margin: 4px 0 0; color: var(--text-bright); font-size: 18px; }
 .portal-mastery-state svg, .portal-empty svg { color: var(--acid); }
+.portal-mastery-shell { display: flex; flex-direction: column; gap: 14px; }
+.portal-mastery-switch { display: inline-flex; gap: 2px; align-self: flex-start; padding: 2px; border: 1px solid var(--line); border-radius: var(--r-md); background: var(--inset); }
+.portal-mastery-switch button { display: flex; gap: 6px; align-items: center; padding: 5px 11px; border: 0; border-radius: var(--r-sm); color: var(--muted); background: transparent; font-size: 12px; }
+.portal-mastery-switch button:hover { color: var(--text); }
+.portal-mastery-switch button[aria-pressed="true"] { color: var(--accent-text); background: var(--accent-surface); }
+
+/* Band ramp: weak -> strong. Shared by cohort bars, concept rows and the trend chart. */
+[data-band="weak"] { --band: var(--danger); }
+[data-band="developing"] { --band: var(--warm); }
+[data-band="proficient"] { --band: var(--acid-dim); }
+[data-band="strong"] { --band: var(--green); }
+
+.portal-cohort { display: flex; flex-direction: column; gap: 14px; }
+.portal-cohort-cards { display: grid; grid-template-columns: repeat(auto-fit, minmax(170px, 1fr)); gap: 10px; }
+.portal-cohort-cards article { display: flex; flex-direction: column; gap: 3px; padding: 13px 14px; border: 1px solid var(--line); border-radius: var(--r-lg); background: var(--surface); }
+.portal-cohort-cards article[data-alert="true"] { border-color: var(--danger-border); background: var(--danger-surface); }
+.portal-cohort-cards article[data-alert="true"] strong { color: var(--danger); }
+.portal-cohort-cards span { color: var(--faint); font-size: 10px; font-weight: 700; letter-spacing: .08em; text-transform: uppercase; }
+.portal-cohort-cards strong { color: var(--text-bright); font-size: 26px; font-weight: 700; line-height: 1.1; }
+.portal-cohort-cards strong small { color: var(--muted); font-size: 15px; font-weight: 600; }
+.portal-cohort-cards article > small { color: var(--muted); font-size: 11px; }
+.portal-cohort-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(300px, 1fr)); gap: 14px; align-items: start; }
+.portal-cohort-panel { padding: 14px; border: 1px solid var(--line); border-radius: var(--r-lg); background: var(--surface); }
+.portal-cohort-panel > header { display: flex; gap: 12px; align-items: flex-end; justify-content: space-between; margin-bottom: 12px; }
+.portal-cohort-panel h3 { margin: 2px 0 0; color: var(--text-bright); font-size: 14px; }
+.portal-cohort-panel > header small { color: var(--faint); font-size: 11px; white-space: nowrap; }
+.portal-cohort-empty { margin: 0; color: var(--muted); font-size: 11px; }
+.portal-band-bar { display: flex; height: 4px; border-radius: 999px; background: var(--inset); overflow: hidden; }
+.portal-band-bar em { display: block; height: 100%; background: var(--band, var(--muted)); }
+.portal-cohort-concepts { display: flex; flex-direction: column; gap: 8px; }
+.portal-cohort-concepts article { display: grid; grid-template-columns: 1fr auto; gap: 5px 12px; align-items: center; padding: 10px 12px; border: 1px solid var(--line-soft); border-radius: var(--r-md); background: var(--surface-raised); }
+.portal-cohort-concepts b { color: var(--text-bright); font-size: 13px; }
+.portal-cohort-concepts small { display: block; color: var(--muted); font-size: 11px; }
+.portal-cohort-concepts article > span { color: var(--band, var(--text-bright)); font-size: 15px; font-weight: 700; }
+.portal-cohort-concepts .portal-band-bar { grid-column: 1 / -1; }
+.portal-cohort-split { grid-column: 1 / -1; color: var(--faint) !important; font-size: 10px !important; }
+.portal-cohort-students { display: flex; flex-direction: column; gap: 2px; }
+.portal-cohort-students button { display: flex; gap: 12px; align-items: center; justify-content: space-between; padding: 8px 10px; border: 1px solid transparent; border-radius: var(--r-md); color: var(--text); background: transparent; text-align: left; }
+.portal-cohort-students button:hover { border-color: var(--line); background: var(--hover); }
+.portal-cohort-students b { display: block; color: var(--text-bright); font-size: 13px; }
+.portal-cohort-students small { color: var(--muted); font-size: 11px; }
+.portal-cohort-students strong { color: var(--band, var(--faint)); font-size: 15px; font-weight: 700; }
+.portal-cohort-trend { display: grid; grid-auto-flow: column; grid-auto-columns: 1fr; gap: 6px; align-items: end; }
+.portal-cohort-trend > div { display: flex; flex-direction: column; gap: 3px; align-items: center; text-align: center; }
+.portal-cohort-trend i { display: flex; align-items: flex-end; width: 100%; height: 78px; border-radius: var(--r-sm); background: var(--inset); }
+.portal-cohort-trend em { display: block; width: 100%; min-height: 2px; border-radius: var(--r-sm); background: var(--band, var(--line-bright)); }
+.portal-cohort-trend b { color: var(--text-bright); font-size: 12px; }
+.portal-cohort-trend small { color: var(--faint); font-size: 10px; line-height: 1.3; }
 .portal-mastery { display: grid; grid-template-columns: 200px 1fr; gap: 18px; }
 .portal-mastery:not(:has(.portal-mastery-students)) { grid-template-columns: 1fr; }
 .portal-sync-notice { grid-column: 1 / -1; padding: 8px 12px; border: 1px solid var(--accent-border); border-radius: var(--r-md); color: var(--acid); background: var(--accent-inset); font-size: 12px; }
+.portal-mastery-note { grid-column: 1 / -1; margin: 0; color: var(--muted); font-size: 11px; line-height: 1.5; }
 .portal-mastery-students { display: flex; flex-direction: column; gap: 4px; }
 .portal-mastery-students > span { color: var(--faint); font-size: 10px; font-weight: 700; letter-spacing: .1em; text-transform: uppercase; }
 .portal-mastery-students button { display: flex; flex-direction: column; gap: 2px; padding: 8px 10px; border: 1px solid transparent; border-radius: var(--r-md); color: var(--text); background: transparent; text-align: left; }
@@ -1014,15 +1063,16 @@ body[data-resize-orientation="horizontal"], body[data-resize-orientation="horizo
 .portal-mastery-students small { color: var(--muted); font-size: 11px; }
 .portal-mastery-detail header { display: flex; align-items: flex-end; justify-content: space-between; margin-bottom: 14px; }
 .portal-mastery-detail h2 { margin: 2px 0 0; color: var(--text-bright); font-size: 20px; }
+.portal-mastery-detail header > div > small { display: block; margin-top: 2px; color: var(--muted); font-size: 11px; }
 .portal-mastery-detail header strong { color: var(--acid); font-size: 28px; font-weight: 700; }
 .portal-mastery-detail header strong small { font-size: 14px; color: var(--muted); }
 .portal-mastery-concepts { display: flex; flex-direction: column; gap: 8px; margin-bottom: 20px; }
 .portal-mastery-concepts article { display: grid; grid-template-columns: 1fr auto; gap: 4px 12px; align-items: center; padding: 10px 12px; border: 1px solid var(--line); border-radius: var(--r-md); background: var(--surface); }
 .portal-mastery-concepts b { color: var(--text-bright); font-size: 13px; }
 .portal-mastery-concepts small { display: block; color: var(--muted); font-size: 11px; }
-.portal-mastery-concepts article > span { color: var(--acid); font-size: 13px; font-weight: 700; }
+.portal-mastery-concepts article > span { color: var(--band, var(--acid)); font-size: 13px; font-weight: 700; }
 .portal-mastery-concepts i { grid-column: 1 / -1; display: block; height: 4px; border-radius: 999px; background: var(--inset); overflow: hidden; }
-.portal-mastery-concepts em { display: block; height: 100%; background: var(--acid); }
+.portal-mastery-concepts em { display: block; height: 100%; background: var(--band, var(--acid)); }
 .portal-mastery-events h3 { margin: 0 0 8px; color: var(--text-bright); font-size: 13px; }
 .portal-mastery-events article { display: flex; gap: 10px; align-items: center; padding: 8px 0; border-top: 1px solid var(--line-soft); }
 .portal-mastery-events b { display: block; color: var(--text); font-size: 12px; }

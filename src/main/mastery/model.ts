@@ -9,6 +9,50 @@ import type {
 import { CATALOG_VERSION } from './catalog'
 
 const DAY_MS = 86_400_000
+/**
+ * Calibration knobs. Tune against a real cohort; do not inline these literals.
+ *
+ * Recency and retention do two different jobs, deliberately split:
+ *
+ * RECENCY_* weights one item against another — trajectory. It answers "which of this student's answers
+ * still describes them?", so recent work outvotes old work. It CANNOT express "you have not touched this
+ * in a year": on a uniform body of evidence a per-item factor scales numerator and denominator alike and
+ * cancels out of the ratio. The floor is deliberately high: old failures must keep real voting weight, or
+ * a student washes out a bad September by waiting six months and answering a handful of questions.
+ *
+ * RETENTION_* decays the concept as a whole — forgetting. It multiplies the finished score by how long it
+ * has been since the student last did a session's worth of work, floored at RETENTION_FLOOR because
+ * disuse fades skill but does not delete it (a student who mastered closures in October still knows a lot
+ * in June). Flawless work reads 100 fresh, 91 at 90 days, 84 at six months, 76 at a year, 71 at two years.
+ *
+ * PRACTICE_MASS is what counts as "a session": rigor-weighted, so one throwaway true/false cannot reset
+ * two years of decay, while a passed review (a few real items) restores the score immediately.
+ */
+export const RECENCY_TAU_DAYS = 90
+export const RECENCY_FLOOR = 0.35
+export const RETENTION_TAU_DAYS = 250
+export const RETENTION_FLOOR = 0.7
+export const PRACTICE_MASS = 3
+export const PRIOR_SHRINK_WEIGHT = 12
+export const RETRY_PENALTY_PER_ATTEMPT = 0.15
+export const CRITICAL_CLEAR_ITEMS = 3
+/**
+ * Ceilings, not failures. A capped concept still shows the work the student did; it just cannot read
+ * higher than what they actually demonstrated. Both are `base + range * ratio`, so ratio 1 lands at 100.
+ *
+ * FIRST_ATTEMPT: ratio is weighted first-exposure accuracy. Because a retry-free student always has
+ * mastery <= 100 * ratio and the ceiling is >= 100 * ratio for every ratio <= 1, this cap is inert
+ * unless retries lifted the score above first-exposure reality. Balance: 0% first-try then all-correct
+ * retries caps at 55 (below the 60 prerequisite gate, well below 'strong'); half the material learned
+ * on retry caps at 77 ('proficient' — remediation is the product's learning loop, so it still clears
+ * the gate); one mistake in forty caps at ~99 (no practical effect).
+ *
+ * RIGOR: ratio is the mean difficulty x format weight actually demonstrated. Easy true/false (0.44)
+ * ceilings at 77, medium multiple choice (0.7) at 90, anything at 0.9+ at 100. A student the tutor fed
+ * only easy recall reads 'proficient', never 'strong', and one harder item starts lifting the ceiling.
+ */
+export const FIRST_ATTEMPT_CEILING = { base: 55, range: 45 } as const
+export const RIGOR_CEILING = { base: 55, range: 50 } as const
 const difficultyWeight = { easy: 0.8, medium: 1, hard: 1.25 } as const
 const formatWeight: Record<MasteryEvidenceFormat, number> = {
   multiple_choice: 0.7,
@@ -53,13 +97,34 @@ function boundedEvidence(input: MasteryEvidence, now: string): MasteryEvidence {
   }
 }
 
-function effectiveEvidence(profile: MasteryProfile, conceptId: string): MasteryEvidence[] {
-  const groups = new Map<string, MasteryEvidence>()
-  for (const item of Object.values(profile.evidence).filter((candidate) => candidate.conceptId === conceptId)) {
-    const current = groups.get(item.independenceGroup)
-    if (!current || item.score > current.score || (item.score === current.score && item.occurredAt > current.occurredAt)) groups.set(item.independenceGroup, item)
+/**
+ * groupFirstAt anchors decay to when the question was FIRST seen, so a retry cannot refresh the weight of stale work.
+ * firstScore is the raw score of the earliest attempt in the group — the un-retryable signal of what the student knew.
+ */
+type EffectiveEvidence = MasteryEvidence & { groupFirstAt: string; firstScore: number }
+
+function mergeGroup(members: MasteryEvidence[]): EffectiveEvidence {
+  const scored = members.map((member) => ({ ...member, score: Math.max(0, member.score * (1 - RETRY_PENALTY_PER_ATTEMPT * (member.attempt - 1))) }))
+  const best = scored.reduce((winner, item) => (item.score > winner.score || (item.score === winner.score && item.occurredAt > winner.occurredAt) ? item : winner))
+  const first = members.reduce((earliest, item) => (item.attempt < earliest.attempt || (item.attempt === earliest.attempt && item.occurredAt < earliest.occurredAt) ? item : earliest))
+  return {
+    ...best,
+    groupFirstAt: members.reduce((at, item) => (item.occurredAt < at ? item.occurredAt : at), members[0].occurredAt),
+    firstScore: first.score,
+    // The flag belongs to the question, not to one attempt at it: retrying the question cannot delete it.
+    criticalMisconception: members.some((item) => item.criticalMisconception)
   }
-  return [...groups.values()].sort((left, right) => left.occurredAt.localeCompare(right.occurredAt) || left.id.localeCompare(right.id))
+}
+
+function effectiveEvidence(profile: MasteryProfile, conceptId: string): EffectiveEvidence[] {
+  const groups = new Map<string, MasteryEvidence[]>()
+  for (const raw of Object.values(profile.evidence)) {
+    if (raw.conceptId !== conceptId) continue
+    const members = groups.get(raw.independenceGroup)
+    if (members) members.push(raw)
+    else groups.set(raw.independenceGroup, [raw])
+  }
+  return [...groups.values()].map(mergeGroup).sort((left, right) => left.occurredAt.localeCompare(right.occurredAt) || left.id.localeCompare(right.id))
 }
 
 function statusFor(mastery: number, confidence: number): MasteryStatus {
@@ -86,22 +151,58 @@ export function projectConcept(profile: MasteryProfile, conceptId: string, now: 
 
   let totalWeight = 0
   let weightedScore = 0
+  let firstAttemptScore = 0
+  let rigorSum = 0
   const difficultyDistribution = { easy: 0, medium: 0, hard: 0 }
   const formats = new Set<MasteryEvidenceFormat>()
   const sources = new Set<MasteryEvidenceSource>()
   const assessments = new Set<string>()
+  const practice: { age: number; rigor: number }[] = []
   for (const item of items) {
-    const weight = difficultyWeight[item.difficulty] * formatWeight[item.format]
+    const itemAgeDays = Math.max(0, (Date.parse(now) - Date.parse(item.groupFirstAt)) / DAY_MS)
+    const rigor = difficultyWeight[item.difficulty] * formatWeight[item.format]
+    // Score-weighted: practice is what the student DEMONSTRATED. A failed review is not a refresh — it is
+    // confirmation of the decay — so it must not reset the curve and read higher than the decayed estimate.
+    practice.push({ age: itemAgeDays, rigor: rigor * item.score })
+    const weight = rigor * Math.max(RECENCY_FLOOR, Math.exp(-itemAgeDays / RECENCY_TAU_DAYS))
     totalWeight += weight
     weightedScore += item.score * weight
+    firstAttemptScore += item.firstScore * weight
+    rigorSum += rigor
     difficultyDistribution[item.difficulty] += 1
     formats.add(item.format)
     sources.add(item.source)
     assessments.add(item.assessmentId)
   }
 
-  let mastery = Math.round(((weightedScore + 0.6) / (totalWeight + 1.2)) * 100)
-  const critical = items.some((item) => item.criticalMisconception)
+  // Prior shrinks as real evidence lands: still protective on thin evidence, retired once a body of work exists.
+  const prior = 1.2 / (1 + totalWeight / PRIOR_SHRINK_WEIGHT)
+  let mastery = Math.round(((weightedScore + prior / 2) / (totalWeight + prior)) * 100)
+  const firstAttemptCeiling = Math.round(FIRST_ATTEMPT_CEILING.base + FIRST_ATTEMPT_CEILING.range * (firstAttemptScore / totalWeight))
+  const rigorCeiling = Math.round(RIGOR_CEILING.base + RIGOR_CEILING.range * Math.min(1, rigorSum / items.length))
+  const cappedByRetries = mastery > firstAttemptCeiling
+  const cappedByRigor = mastery > rigorCeiling
+  mastery = Math.min(mastery, firstAttemptCeiling, rigorCeiling)
+  // Time since the last session's worth of demonstrated work, measured on groupFirstAt so re-answering an
+  // old question is not fresh practice. Below PRACTICE_MASS the whole record is the session, so the oldest
+  // item dates it: a student who never demonstrated a session's worth carries the age of everything.
+  practice.sort((left, right) => left.age - right.age)
+  let practiceMass = 0
+  let practiceAgeDays = practice.at(-1)!.age
+  for (const entry of practice) {
+    practiceMass += entry.rigor
+    if (practiceMass >= PRACTICE_MASS) { practiceAgeDays = entry.age; break }
+  }
+  const retention = RETENTION_FLOOR + (1 - RETENTION_FLOOR) * Math.exp(-practiceAgeDays / RETENTION_TAU_DAYS)
+  const decayed = Math.round(mastery * retention)
+  const cappedByDecay = decayed < mastery
+  mastery = decayed
+  const flagged = items.filter((item) => item.criticalMisconception)
+  // A flag clears only by later, first-attempt, at-or-above-difficulty work — never by retrying the question that raised it.
+  // Anchored to groupFirstAt (when the flag was raised), so retrying the flagged question cannot move the bar and
+  // retroactively discount recovery work the student had already done.
+  const critical = flagged.length > 0 && !flagged.every((flag) =>
+    items.filter((item) => item.occurredAt > flag.groupFirstAt && item.score >= 0.9 && item.attempt === 1 && difficultyWeight[item.difficulty] >= difficultyWeight[flag.difficulty]).length >= CRITICAL_CLEAR_ITEMS)
   if (critical) mastery = Math.min(mastery, 59)
   const lastAt = items.at(-1)!.occurredAt
   const ageDays = Math.max(0, (Date.parse(now) - Date.parse(lastAt)) / DAY_MS)
@@ -122,6 +223,9 @@ export function projectConcept(profile: MasteryProfile, conceptId: string, now: 
     `${items.length} independent evidence ${items.length === 1 ? 'item' : 'items'} across ${formats.size} question ${formats.size === 1 ? 'format' : 'formats'}.`,
     `The latest evidence is ${Math.round(ageDays)} days old; confidence reflects recency and source diversity.`
   ]
+  if (cappedByRetries) reasons.push('Much of this was answered correctly only on a retry, so the score is held to first-attempt accuracy.')
+  if (cappedByRigor) reasons.push('The questions answered so far were mostly low-difficulty recall, so the score is capped until harder work lands.')
+  if (cappedByDecay) reasons.push(`This concept has not been practised in about ${Math.round(practiceAgeDays)} days, so the score reads below the level last demonstrated. A review will restore it.`)
   if (critical) reasons.push('An unresolved critical misconception caps this concept below proficiency.')
   if (confidence < 0.35) reasons.push('More independent evidence is needed before this score is considered reliable.')
   return {

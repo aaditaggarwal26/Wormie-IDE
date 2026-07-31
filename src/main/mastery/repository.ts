@@ -1,7 +1,7 @@
 import { randomUUID } from 'node:crypto'
 import type { GamificationState, LearningGoal, MasteryProfile, MisconceptionRecord, PersonalizationState, ReviewState } from '../../shared/contracts'
 import { createEmptyMasteryProfile } from './model'
-import { MASTERY_SCHEMA_VERSION, migrateMasteryState, type LegacyMasteryInput } from './migrations'
+import { MASTERY_SCHEMA_VERSION, migrateMasteryState, profileNeedsRebuild, type LegacyMasteryInput } from './migrations'
 import { createDefaultPersonalization } from './personalization'
 import { createEmptyGamification } from './gamification'
 
@@ -48,11 +48,20 @@ export class MasteryRepository {
 
   read(): MasteryState { return structuredClone(this.state) }
 
+  /**
+   * The mutator's input is this repository's own already-migrated state, so migrating the result bought
+   * nothing and cost everything: it replayed every stored evidence item through `applyEvidence` on every
+   * write (140ms at 1000 items, ~2s for a third-year student, blocking the Electron main process) and
+   * re-stamped every scoreHistory point with wall-clock now. Migration belongs on the two untrusted inputs
+   * — bytes off disk and state off the network — plus the one case a mutator can still break: a profile whose
+   * projections no longer match its evidence. `profileNeedsRebuild` is a single pass, so the rebuild is paid
+   * only by the write that actually invalidated the projections.
+   */
   update(mutator: (state: MasteryState) => MasteryState, options: { markDirty?: boolean } = {}): MasteryState {
     const next = mutator(this.read())
     next.updatedAt = new Date().toISOString()
     if (options.markDirty !== false) next.sync = { ...next.sync, pending: true, lastError: undefined }
-    this.state = migrateMasteryState(next, [], new Date().toISOString(), this.state.deviceId)
+    this.state = profileNeedsRebuild(next.profile) ? migrateMasteryState({ ...next, schemaVersion: 0 }, [], next.updatedAt, this.state.deviceId) : next
     this.persist()
     return this.read()
   }

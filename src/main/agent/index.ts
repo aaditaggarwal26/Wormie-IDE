@@ -32,7 +32,8 @@ import { createWorkspaceSnapshot } from '../workspace'
 import { buildWorkspaceContext, bumpWorkspaceContextRevision, workspaceContextRevision } from './context'
 import { CodexAppServer } from './codexAppServer'
 import { sanitizeAgentActivity } from './activity'
-import { gradeQuiz, type AnswerKey } from './grading'
+import { gradeQuiz, learningAnswerKey, type AnswerKey } from './grading'
+import { recordPrerequisiteQuizEvidence, type EvidenceRecorder } from './masteryIntegration'
 import { createSerialQueue, operationTimeoutMs, timeoutErrorMessage } from './modelPolicy'
 import { ModelGateway, validateBaseUrl, type ModelOperation } from './provider'
 import { materializeProposalEdits, type ResolvedProposalTextEdit } from './proposalEdits'
@@ -144,7 +145,7 @@ function validateRelativeChangePath(rootPath: string, relativePath: string): str
   return absolutePath
 }
 
-type MasteryReviewTarget = {
+type MasteryReviewTarget = EvidenceRecorder & {
   setReviewGenerator: (generator: (prompt: string) => Promise<ReviewDraft>) => void
 }
 
@@ -521,11 +522,7 @@ Create 2-5 concise concept lessons and 3-5 multiple-choice questions that test a
     }
     const internalSession: InternalSession = {
       publicSession,
-      answerKey: draft.quiz.map((question, index) => ({
-        questionId: quiz[index].id,
-        correctOption: question.correctOption,
-        explanation: question.explanation
-      })),
+      answerKey: learningAnswerKey(draft, quiz.map((question) => question.id)),
       contextRequest,
       context: { revision: contextRevision, value: context },
       workspaceRoot: rootPath,
@@ -554,9 +551,25 @@ Create 2-5 concise concept lessons and 3-5 multiple-choice questions that test a
     const session = sessions.get(submission?.sessionId)
     if (!session) throw new Error('This learning session expired. Start the request again.')
     if (session.attempts >= 3 && !session.passed) throw new Error('This quiz reached its attempt limit. Start a new learning session for fresh questions.')
+    // Re-submitting a check you already passed (double click, renderer retry) must not deposit a second
+    // evidence item at a higher attempt number. The understanding gate returns its stored result the same way.
+    if (session.passed) return gradeQuiz(submission, session.answerKey, session.publicSession.passingScore)
     session.attempts += 1
     const result = gradeQuiz(submission, session.answerKey, session.publicSession.passingScore)
     session.passed = result.passed
+    // The attempt limit above tells a stuck student to start a new session, which would otherwise re-enter
+    // mastery as first-exposure evidence — the same farm the understanding gate closes by carrying its count
+    // forward. Abandoned sessions for this same request count; ones the student passed do not, so honest
+    // repeat work on a request costs nothing. ponytail: expired sessions are pruned, so this undercounts
+    // across an app restart — the retry penalty has already floored those attempts by then.
+    const priorAttempts = [...sessions.values()]
+      .filter((other) => other !== session && !other.passed && other.workspaceRoot === session.workspaceRoot && other.publicSession.request === session.publicSession.request)
+      .reduce((sum, other) => sum + other.attempts, 0)
+    // Mastery is the student's own knowledge model, not the teacher-visible activity log, so it
+    // records in a sandbox too — same as the understanding gate. Only the assignment activity log
+    // below stays behind usesAssignmentPolicy. assessmentId is the session uuid and attempt counts
+    // per session, so the id is stable and no other recorder writes this source:assessmentId.
+    recordPrerequisiteQuizEvidence(mastery, session.publicSession.id, priorAttempts + session.attempts, result, session.answerKey)
     await recordAssignmentActivity(session.workspaceRoot, { type: 'quiz', sessionId: session.publicSession.id, score: result.score, passed: result.passed })
     emitPhase(
       event.sender,

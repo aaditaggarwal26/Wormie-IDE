@@ -6,3 +6,6 @@ coverage/
 *.tsbuildinfo
 .DS_Store
 Thumbs.db
+
+# Supabase CLI local link state
+supabase/.temp/

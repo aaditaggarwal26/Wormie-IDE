@@ -20,7 +20,8 @@ import {
   type LearningSession,
   type ProposedFileChange,
   type QuizResult,
-  type QuizSubmission
+  type QuizSubmission,
+  type WorkspacePurpose
 } from '../../shared/contracts'
 import { isPathInside, validateEntryName } from '../pathSafety'
 import { readAssignment } from '../assignments/storage'
@@ -36,7 +37,8 @@ import { createSerialQueue, operationTimeoutMs, timeoutErrorMessage } from './mo
 import { ModelGateway, validateBaseUrl, type ModelOperation } from './provider'
 import { materializeProposalEdits, type ResolvedProposalTextEdit } from './proposalEdits'
 import { hasReviewedChange, resolveReviewedChanges } from './proposalReview'
-import { changeConceptDraftSchema, learningDraftSchema, proposalDraftSchema, remediationDraftSchema, semanticGradeSchema, understandingQuizDraftSchema } from './schemas'
+import { changeConceptDraftSchema, learningDraftSchema, proposalDraftSchema, remediationDraftSchema, reviewDraftSchema, semanticGradeSchema, understandingQuizDraftSchema, type ReviewDraft } from './schemas'
+import { usesAssignmentPolicy } from './workspacePurpose'
 import type { UnderstandingController } from '../understanding'
 
 type InternalSession = {
@@ -142,11 +144,17 @@ function validateRelativeChangePath(rootPath: string, relativePath: string): str
   return absolutePath
 }
 
+type MasteryReviewTarget = {
+  setReviewGenerator: (generator: (prompt: string) => Promise<ReviewDraft>) => void
+}
+
 export function registerAgentHandlers(
   store: Store<AppPreferences>,
   getWorkspaceRoot: () => string | null,
+  getWorkspacePurpose: () => WorkspacePurpose,
   understanding: UnderstandingController,
   progressStorageRoot: string,
+  mastery: MasteryReviewTarget,
   isTrustedSender: (event: IpcMainEvent | IpcMainInvokeEvent) => boolean
 ): void {
   const assertTrusted = (event: IpcMainInvokeEvent) => {
@@ -208,6 +216,15 @@ export function registerAgentHandlers(
     passingScore: number
     allowGeneration: boolean
   }> {
+    // A sandbox desk never inherits a manifest that happens to sit in the opened folder.
+    if (!usesAssignmentPolicy(getWorkspacePurpose())) {
+      return {
+        assignmentId: null,
+        assignmentRevision: null,
+        passingScore: store.get('learningPassingScore') ?? 80,
+        allowGeneration: true
+      }
+    }
     const state = await readAssignment(rootPath)
     if (!state.manifest) {
       return {
@@ -237,12 +254,14 @@ export function registerAgentHandlers(
   }
 
   async function recordAssignmentActivity(rootPath: string, input: AssignmentAiActivityInput): Promise<void> {
+    if (!usesAssignmentPolicy(getWorkspacePurpose())) return
     const assignment = await readAssignment(rootPath)
     if (!assignment.manifest || !assignment.revision) return
     await appendAiActivity(progressStorageRoot, rootPath, assignment.manifest, assignment.revision, input)
   }
 
   async function assertAssignmentActivityRecordable(rootPath: string): Promise<string | undefined> {
+    if (!usesAssignmentPolicy(getWorkspacePurpose())) return undefined
     const assignment = await readAssignment(rootPath)
     if (!assignment.manifest || !assignment.revision) return undefined
     const progress = await readProgress(progressStorageRoot, rootPath, assignment.manifest, assignment.revision)
@@ -384,6 +403,8 @@ export function registerAgentHandlers(
     generateRemediation: (prompt) => runModel('remediation', (gateway, signal) => gateway.generateStructured('remediation', prompt, remediationDraftSchema, signal)),
     modelIdentifier: () => getConfig().model || 'codex-default'
   })
+
+  mastery.setReviewGenerator((prompt) => runModel('review-quiz', (gateway, signal) => gateway.generateStructured('review-quiz', prompt, reviewDraftSchema, signal)))
 
   ipcMain.handle(IPC_CHANNELS.agentGetConfig, (event) => {
     assertTrusted(event)

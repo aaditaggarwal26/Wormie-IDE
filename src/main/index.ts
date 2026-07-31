@@ -159,7 +159,7 @@ if (!app.requestSingleInstanceLock()) {
   })
   registerGitHandlers(workspace.getWorkspaceRoot, understanding, isTrustedSender)
   registerTerminalHandlers(workspace.getWorkspaceRoot, isTrustedSender)
-  registerAgentHandlers(store, workspace.getWorkspaceRoot, understanding, progressStorageRoot, isTrustedSender)
+  registerAgentHandlers(store, workspace.getWorkspaceRoot, () => workspacePurpose, understanding, progressStorageRoot, mastery, isTrustedSender)
 
   app.on('second-instance', (_event, commandLine) => {
     const inviteLink = classroomInviteFromArguments(commandLine)

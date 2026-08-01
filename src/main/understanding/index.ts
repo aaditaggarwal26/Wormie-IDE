@@ -7,9 +7,12 @@ import type {
   KnowledgeMastery,
   PrivateQuizQuestion,
   UnderstandingAnswer,
-  UnderstandingQuiz
+  UnderstandingQuiz,
+  UnderstandingSettings,
+  WorkspacePurpose
 } from '../../shared/contracts'
 import { IPC_CHANNELS } from '../../shared/contracts'
+import { usesAssignmentPolicy } from '../agent/workspacePurpose'
 import type { ChangeConceptDraft, RemediationDraft, SemanticGradeDraft, UnderstandingQuizDraft } from '../agent/schemas'
 import { fingerprintChange } from './fingerprint'
 import { UnderstandingGateService } from './gate'
@@ -30,6 +33,27 @@ type UnderstandingAi = {
 }
 
 const maxQuizContexts = 32
+
+const gateSwitches = [
+  ['enabled', 'Understanding checks'],
+  ['requireBeforeAiApply', 'The check before applying AI changes'],
+  ['requireBeforeCommit', 'The check before committing']
+] as const
+
+export function assertGateNotWeakened(current: UnderstandingSettings, next: UnderstandingSettings): void {
+  for (const [key, label] of gateSwitches) {
+    if (current[key] && !next?.[key]) throw new Error(`${label} cannot be turned off inside an assignment workspace.`)
+  }
+  if (!current.developerBypass && next?.developerBypass) {
+    throw new Error('Developer bypass cannot be enabled inside an assignment workspace.')
+  }
+  if (typeof next?.passingScore === 'number' && next.passingScore < current.passingScore) {
+    throw new Error('The passing score cannot be lowered inside an assignment workspace.')
+  }
+  if (current.triggerLevel === 'minor' && next?.triggerLevel === 'major') {
+    throw new Error('The quiz trigger cannot be narrowed inside an assignment workspace.')
+  }
+}
 
 export class UnderstandingController {
   readonly gates: UnderstandingGateService
@@ -113,7 +137,10 @@ export class UnderstandingController {
     return { changeId: change.id, fingerprint, significance, gate: this.gates.createGate(change, quiz, privateQuestions) }
   }
 
-  registerIpc(isTrustedSender: (event: IpcMainInvokeEvent) => boolean): void {
+  registerIpc(
+    isTrustedSender: (event: IpcMainInvokeEvent) => boolean,
+    getWorkspacePurpose: () => WorkspacePurpose
+  ): void {
     const assertTrusted = (event: IpcMainInvokeEvent) => {
       if (!isTrustedSender(event)) throw new Error('Understanding access was denied for this window.')
     }
@@ -123,6 +150,8 @@ export class UnderstandingController {
     })
     ipcMain.handle(IPC_CHANNELS.understandingSaveSettings, (event, settings) => {
       assertTrusted(event)
+      // Inside a teacher-owned assignment the gate is not the student's to turn down.
+      if (usesAssignmentPolicy(getWorkspacePurpose())) assertGateNotWeakened(this.gates.getSettings(), settings)
       return this.gates.setSettings(settings)
     })
     ipcMain.handle(IPC_CHANNELS.understandingGetHistory, (event) => {

@@ -8,8 +8,8 @@ describe('prerequisite quiz mastery integration', () => {
       score: 50, passed: false,
       feedback: [{ questionId: 'q1', correct: true, explanation: 'Good' }, { questionId: 'q2', correct: false, explanation: 'Review' }]
     }, [
-      { questionId: 'q1', correctOption: 0, explanation: 'Good', conceptId: 'ipc.validation', difficulty: 'hard', format: 'multiple_choice' },
-      { questionId: 'q2', correctOption: 1, explanation: 'Review', conceptId: 'electron.process-model', difficulty: 'medium', format: 'multiple_choice' }
+      { questionId: 'q1', correctOption: 0, explanation: 'Good', conceptIndex: 0, conceptId: 'ipc.validation', difficulty: 'hard', format: 'multiple_choice' },
+      { questionId: 'q2', correctOption: 1, explanation: 'Review', conceptIndex: 1, conceptId: 'electron.process-model', difficulty: 'medium', format: 'multiple_choice' }
     ])
     expect(recordAssessment).toHaveBeenCalledWith(expect.objectContaining({
       source: 'prerequisite_quiz', assessmentId: 'session-1', attempt: 2,

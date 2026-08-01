@@ -32,7 +32,9 @@ import { createWorkspaceSnapshot } from '../workspace'
 import { buildWorkspaceContext, bumpWorkspaceContextRevision, workspaceContextRevision } from './context'
 import { CodexAppServer } from './codexAppServer'
 import { sanitizeAgentActivity } from './activity'
-import { gradeQuiz, type AnswerKey } from './grading'
+import { gradeQuiz, requiredCorrect, type AnswerKey } from './grading'
+import { recordPrerequisiteQuizEvidence } from './masteryIntegration'
+import { normalizeConceptToArea } from '../understanding/taxonomy'
 import { createSerialQueue, operationTimeoutMs, timeoutErrorMessage } from './modelPolicy'
 import { ModelGateway, validateBaseUrl, type ModelOperation } from './provider'
 import { materializeProposalEdits, type ResolvedProposalTextEdit } from './proposalEdits'
@@ -146,6 +148,7 @@ function validateRelativeChangePath(rootPath: string, relativePath: string): str
 
 type MasteryReviewTarget = {
   setReviewGenerator: (generator: (prompt: string) => Promise<ReviewDraft>) => void
+  recordAssessment: import('../mastery/service').MasteryService['recordAssessment']
 }
 
 export function registerAgentHandlers(
@@ -495,6 +498,8 @@ export function registerAgentHandlers(
       'learning',
       `Analyze this requested change and teach only the prerequisite concepts. Do not provide implementation code yet.
 Create 2-5 concise concept lessons and 3-5 multiple-choice questions that test applied understanding, not trivia.
+Set each question's conceptIndex to the 0-based index of the concept lesson it tests, so a missed
+question can send the learner back to the lesson that covers it.
 
 <user-request>\n${intent}\n</user-request>\n\n${context}`,
       learningDraftSchema,
@@ -517,14 +522,22 @@ Create 2-5 concise concept lessons and 3-5 multiple-choice questions that test a
       concepts: draft.concepts,
       lessonSummary: draft.lessonSummary,
       quiz,
-      passingScore
+      passingScore,
+      requiredCorrect: requiredCorrect(quiz.length, passingScore)
     }
     const internalSession: InternalSession = {
       publicSession,
       answerKey: draft.quiz.map((question, index) => ({
         questionId: quiz[index].id,
         correctOption: question.correctOption,
-        explanation: question.explanation
+        explanation: question.explanation,
+        conceptIndex: question.conceptIndex,
+        // Normalized to a taxonomy area so prerequisite evidence aggregates into the same
+        // buckets the change-understanding gate writes to, instead of a parallel vocabulary.
+        conceptId: normalizeConceptToArea(
+          draft.concepts[question.conceptIndex].name,
+          draft.concepts[question.conceptIndex].name
+        )
       })),
       contextRequest,
       context: { revision: contextRevision, value: context },
@@ -557,6 +570,9 @@ Create 2-5 concise concept lessons and 3-5 multiple-choice questions that test a
     session.attempts += 1
     const result = gradeQuiz(submission, session.answerKey, session.publicSession.passingScore)
     session.passed = result.passed
+    // The gate that fires on every request used to contribute nothing to the learner model,
+    // so the spaced-repetition queue was fed only by the change gate's occasional quizzes.
+    recordPrerequisiteQuizEvidence(mastery, session.publicSession.id, session.attempts, result, session.answerKey)
     await recordAssignmentActivity(session.workspaceRoot, { type: 'quiz', sessionId: session.publicSession.id, score: result.score, passed: result.passed })
     emitPhase(
       event.sender,

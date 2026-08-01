@@ -150,7 +150,7 @@ if (!app.requestSingleInstanceLock()) {
     workspace.setWorkspace,
     isTrustedSender
   )
-  understanding.registerIpc(isTrustedSender)
+  understanding.registerIpc(isTrustedSender, () => workspacePurpose)
   registerMasteryIpc(mastery, isTrustedSender)
   ipcMain.handle(IPC_CHANNELS.workspaceSetPurpose, (event, purpose: unknown): void => {
     if (!isTrustedSender(event)) throw new Error('Untrusted renderer request.')

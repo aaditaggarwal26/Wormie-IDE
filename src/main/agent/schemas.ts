@@ -12,6 +12,7 @@ export const learningDraftSchema = z.object({
     prompt: z.string().min(1).max(600),
     options: z.array(z.string().min(1).max(300)).min(3).max(5),
     correctOption: z.number().int().min(0).max(4),
+    conceptIndex: z.number().int().min(0).max(4),
     explanation: z.string().min(1).max(600)
   })).min(3).max(5)
 }).superRefine((value, context) => {
@@ -21,6 +22,13 @@ export const learningDraftSchema = z.object({
         code: 'custom',
         message: 'The correct option must refer to an available answer.',
         path: ['quiz', index, 'correctOption']
+      })
+    }
+    if (question.conceptIndex >= value.concepts.length) {
+      context.addIssue({
+        code: 'custom',
+        message: 'Each question must reference a taught concept.',
+        path: ['quiz', index, 'conceptIndex']
       })
     }
   })

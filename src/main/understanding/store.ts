@@ -35,7 +35,7 @@ export type UnderstandingState = {
   history: UnderstandingHistoryEntry[]
   mastery: Record<string, KnowledgeMastery>
   auditEvents: Array<{
-    type: 'quiz_triggered' | 'quiz_started' | 'quiz_passed' | 'quiz_failed' | 'gate_bypassed' | 'change_rejected'
+    type: 'quiz_triggered' | 'quiz_started' | 'quiz_passed' | 'quiz_failed' | 'gate_bypassed' | 'change_rejected' | 'settings_changed'
     at: string
     source: string
     significance?: string
@@ -249,7 +249,21 @@ export class UnderstandingRepository {
   }
 
   setSettings(settings: UnderstandingSettings): UnderstandingSettings {
-    this.state = { ...this.state, settings: normalizeSettings(settings) }
+    const next = normalizeSettings(settings)
+    const previous = this.state.settings
+    // Weakening the gate is the cheapest way past it, so it is never a silent edit.
+    const weakened = (['enabled', 'requireBeforeAiApply', 'requireBeforeCommit'] as const)
+      .some((key) => previous[key] && !next[key])
+      || (!previous.developerBypass && next.developerBypass)
+      || next.passingScore < previous.passingScore
+      || (previous.triggerLevel === 'minor' && next.triggerLevel === 'major')
+    this.state = {
+      ...this.state,
+      settings: next,
+      ...(weakened
+        ? { auditEvents: [...this.state.auditEvents, { type: 'settings_changed' as const, at: new Date().toISOString(), source: 'settings' }] }
+        : {})
+    }
     this.persist()
     return { ...this.state.settings }
   }

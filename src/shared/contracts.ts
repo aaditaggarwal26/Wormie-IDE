@@ -292,6 +292,8 @@ export type LearningSession = {
   lessonSummary: string
   quiz: QuizQuestion[]
   passingScore: number
+  /** How many questions must be correct to pass, so the UI can state the real bar. */
+  requiredCorrect: number
 }
 
 export type QuizSubmission = {
@@ -306,6 +308,8 @@ export type QuizResult = {
     questionId: string
     correct: boolean
     explanation: string
+    /** Index into LearningSession.concepts, sent only for a miss so the UI can reopen that lesson. */
+    conceptIndex?: number
   }>
 }
 

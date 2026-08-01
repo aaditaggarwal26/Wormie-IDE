@@ -64,6 +64,10 @@ export function TutorPane(): React.JSX.Element {
     () => documents.filter((document) => document.content !== document.savedContent),
     [documents]
   )
+  // A failed check no longer explains the answer, so open the lessons it pointed back to.
+  // Kept out of quizResult because that is cleared the moment an answer is edited, which
+  // would slam the concept shut again exactly when the learner went to re-read it.
+  const [missedConcepts, setMissedConcepts] = useState<Set<number>>(new Set())
 
   useEffect(() => window.desktop.onAgentActivity((event) => {
     if (!isRenderableAgentActivity(event) || event.runId !== activeRunId.current) return
@@ -98,6 +102,7 @@ export function TutorPane(): React.JSX.Element {
       setAnswers({})
       setQuizResult(null)
       setQuizAttempts(0)
+      setMissedConcepts(new Set())
       setProposal(null)
     },
     onError: (cause, variables) => {
@@ -112,6 +117,10 @@ export function TutorPane(): React.JSX.Element {
     onSuccess: (result) => {
       setQuizResult(result)
       setQuizAttempts((attempts) => attempts + 1)
+      setMissedConcepts((current) => new Set([
+        ...current,
+        ...result.feedback.flatMap((item) => item.conceptIndex === undefined ? [] : [item.conceptIndex])
+      ]))
       bumpKnowledgeVersion()
     },
     onError: reportError
@@ -225,6 +234,7 @@ export function TutorPane(): React.JSX.Element {
     setAnswers({})
     setQuizResult(null)
     setQuizAttempts(0)
+    setMissedConcepts(new Set())
     setProposal(null)
     setError(null)
     setActivityState(null)
@@ -321,13 +331,13 @@ export function TutorPane(): React.JSX.Element {
         {session && !proposal && (
           <div className="learning-session">
             <div className="session-toolbar">
-              <span>{session.concepts.length} concepts · pass at {session.passingScore}%</span>
+              <span>{session.concepts.length} concepts · {session.requiredCorrect} of {session.quiz.length} correct to pass</span>
               <button onClick={reset} type="button"><RotateCcw size={12} /> Reset</button>
             </div>
             <div className="lesson-summary">{session.lessonSummary}</div>
             <div className="concept-list">
               {session.concepts.map((concept, index) => (
-                <details key={`${concept.name}-${index}`} open={index === 0}>
+                <details key={`${concept.name}-${index}`} open={index === 0 || missedConcepts.has(index)}>
                   <summary><span>{index + 1}</span>{concept.name}<ChevronDown size={12} /></summary>
                   <div className="concept-body">
                     <b>Why it matters</b><p>{concept.whyItMatters}</p>
@@ -359,7 +369,7 @@ export function TutorPane(): React.JSX.Element {
                       <span>{String.fromCharCode(65 + optionIndex)}</span>{option}
                     </label>
                   ))}
-                  {feedback && <p className="quiz-feedback" data-correct={feedback.correct}>{feedback.correct ? 'Correct. ' : 'Review this: '}{feedback.explanation}</p>}
+                  {feedback && <p className="quiz-feedback" data-correct={feedback.correct}>{feedback.correct ? 'Correct. ' : ''}{feedback.explanation}</p>}
                 </fieldset>
               )
             })}

@@ -1,6 +1,8 @@
 import type { ReviewState } from '../../shared/contracts'
 
 const DAY_MS = 86_400_000
+/** Uncapped growth overflows the Date range around the 13th consecutive pass and throws mid-write. A gap longer than the school year is a deletion, not a schedule. */
+export const MAX_REVIEW_INTERVAL_DAYS = 180
 
 export type ReviewOutcome = { score: number; confidence: number; occurredAt: string }
 
@@ -22,7 +24,7 @@ export function scheduleReview(current: ReviewState | null, raw: ReviewOutcome):
   const firstInterval = Math.max(1, Math.round(2 + confidence * 3))
   const ease = Math.min(3, (current?.ease ?? 2.3) + (score >= 0.9 ? 0.1 : 0.03))
   const intervalDays = current
-    ? Math.max(current.intervalDays + 1, Math.round(current.intervalDays * ease * (0.8 + confidence * 0.6) * (score >= 0.95 ? 1.15 : 1)))
+    ? Math.min(MAX_REVIEW_INTERVAL_DAYS, Math.max(current.intervalDays + 1, Math.round(current.intervalDays * ease * (0.8 + confidence * 0.6) * (score >= 0.95 ? 1.15 : 1))))
     : firstInterval
   return {
     conceptId: current?.conceptId ?? '', nextReviewAt: addDays(occurredAt, intervalDays), intervalDays, ease,

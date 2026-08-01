@@ -1,5 +1,5 @@
 import { randomUUID } from 'node:crypto'
-import { ipcMain, type IpcMainInvokeEvent } from 'electron'
+import { ipcMain, type IpcMainInvokeEvent, type WebContents } from 'electron'
 import type {
   ChangeInput,
   ChangeSignificanceResult,
@@ -20,13 +20,17 @@ import type { UnderstandingRepository } from './store'
 import type { MasteryService } from '../mastery/service'
 import { resolveOrRegisterConcept } from '../mastery/catalog'
 
+export type UnderstandingAiActivity = { sender: WebContents; runId: string }
+
 type UnderstandingAi = {
-  extractConcepts: (prompt: string) => Promise<ChangeConceptDraft>
-  generateQuiz: (prompt: string) => Promise<UnderstandingQuizDraft>
+  extractConcepts: (prompt: string, activity?: UnderstandingAiActivity) => Promise<ChangeConceptDraft>
+  generateQuiz: (prompt: string, activity?: UnderstandingAiActivity) => Promise<UnderstandingQuizDraft>
   gradeAnswer: (prompt: string) => Promise<SemanticGradeDraft>
   generateRemediation: (prompt: string) => Promise<RemediationDraft>
   modelIdentifier: () => string
 }
+
+const maxQuizContexts = 32
 
 export class UnderstandingController {
   readonly gates: UnderstandingGateService
@@ -49,9 +53,9 @@ export class UnderstandingController {
         const result = await this.ai.gradeAnswer(buildSemanticGradingPrompt(question, answer, this.quizContexts.get(question.id.split(':')[0]) ?? ''))
         return { correct: result.isCorrect, score: result.score / 100, explanation: result.feedback, misconception: result.misconceptions.join(' ') || undefined }
       },
-      async (quiz, feedback) => {
+      async (quiz, feedback, priorMisconceptions) => {
         if (!this.ai) throw new Error('AI remediation is unavailable.')
-        const result = await this.ai.generateRemediation(buildRemediationPrompt(quiz, feedback, this.quizContexts.get(quiz.id) ?? ''))
+        const result = await this.ai.generateRemediation(buildRemediationPrompt(quiz, feedback, this.quizContexts.get(quiz.id) ?? '', priorMisconceptions))
         return result.lesson
       },
       mastery,
@@ -74,7 +78,7 @@ export class UnderstandingController {
     }
   }
 
-  async prepare(change: ChangeInput, forceNew = false): Promise<ChangeUnderstandingPreparation> {
+  async prepare(change: ChangeInput, forceNew = false, activity?: UnderstandingAiActivity): Promise<ChangeUnderstandingPreparation> {
     const { fingerprint, significance } = this.analyze(change)
     if (!significance.quizRequired) return { changeId: change.id, fingerprint, significance, gate: null }
     const existing = this.gates.getStatus(change.id, fingerprint)
@@ -83,14 +87,14 @@ export class UnderstandingController {
 
     const safeChange = sanitizeChangeContext(change)
     if (safeChange.files.length === 0) throw new Error('No safe text diff is available for a grounded understanding check.')
-    const extracted = await this.ai.extractConcepts(buildConceptExtractionPrompt(safeChange, significance))
+    const extracted = await this.ai.extractConcepts(buildConceptExtractionPrompt(safeChange, significance), activity)
     const conceptIdMap = new Map(extracted.concepts.map((concept) => [concept.id, resolveOrRegisterConcept(concept.id || concept.name)]))
     const concepts = { ...extracted, concepts: extracted.concepts.map((concept) => {
       const canonical = conceptIdMap.get(concept.id)!
       return { ...concept, id: canonical.id, name: canonical.name }
     }) }
     const promptContext = this.mastery?.promptContext()
-    const draft = await this.ai.generateQuiz(buildQuizGenerationPrompt(safeChange, significance, concepts, this.gates.getSettings(), promptContext?.profile ?? [], promptContext?.personalization))
+    const draft = await this.ai.generateQuiz(buildQuizGenerationPrompt(safeChange, significance, concepts, this.gates.getSettings(), promptContext?.profile ?? [], promptContext?.personalization), activity)
     this.validateGrounding(draft, safeChange, significance)
 
     const quizId = randomUUID()
@@ -127,7 +131,7 @@ export class UnderstandingController {
       createdAt: new Date().toISOString(),
       updatedAt: new Date().toISOString()
     }
-    this.quizContexts.set(quizId, JSON.stringify(safeChange))
+    this.storeQuizContext(quizId, JSON.stringify(safeChange))
     return { changeId: change.id, fingerprint, significance, gate: this.gates.createGate(change, quiz, privateQuestions) }
   }
 
@@ -148,16 +152,28 @@ export class UnderstandingController {
       if (typeof quizId !== 'string' || quizId.length > 200 || !answers || typeof answers !== 'object') throw new Error('Invalid quiz draft.')
       return this.gates.saveAnswers(quizId, answers)
     })
-    ipcMain.handle(IPC_CHANNELS.understandingSubmit, (event, submission) => {
+    ipcMain.handle(IPC_CHANNELS.understandingSubmit, async (event, submission) => {
       assertTrusted(event)
       if (!submission || typeof submission.quizId !== 'string' || submission.quizId.length > 200 || !submission.answers || typeof submission.answers !== 'object') throw new Error('Invalid quiz submission.')
-      return this.gates.submit(submission)
+      const result = await this.gates.submit(submission)
+      if (result.passed) this.quizContexts.delete(submission.quizId)
+      return result
     })
     ipcMain.handle(IPC_CHANNELS.understandingBypass, (event, quizId: string, reason: string) => {
       assertTrusted(event)
       if (typeof quizId !== 'string' || quizId.length > 200 || typeof reason !== 'string' || reason.length > 500) throw new Error('Invalid bypass request.')
-      return this.gates.bypass(quizId, reason)
+      const status = this.gates.bypass(quizId, reason)
+      this.quizContexts.delete(quizId)
+      return status
     })
+  }
+
+  private storeQuizContext(quizId: string, context: string): void {
+    if (this.quizContexts.size >= maxQuizContexts) {
+      const oldest = this.quizContexts.keys().next().value
+      if (oldest !== undefined) this.quizContexts.delete(oldest)
+    }
+    this.quizContexts.set(quizId, context)
   }
 
   private validateGrounding(draft: UnderstandingQuizDraft, change: ChangeInput, significance: ChangeSignificanceResult): void {

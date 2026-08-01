@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest'
-import { remediationDraftSchema, semanticGradeSchema, understandingQuizDraftSchema } from '../agent/schemas'
+import { changeConceptDraftSchema, remediationDraftSchema, semanticGradeSchema, understandingQuizDraftSchema } from '../agent/schemas'
 
 const baseQuestion = {
   id: 'q1', type: 'multiple_choice', conceptId: 'ipc', prompt: 'Which process validates the path?',
@@ -30,6 +30,15 @@ describe('understanding AI schemas', () => {
 
   it('rejects source references without a file path', () => {
     expect(() => understandingQuizDraftSchema.parse({ ...draft, questions: [{ ...baseQuestion, sourceReferences: [{ path: '' }] }, { ...baseQuestion, id: 'q2' }, { ...baseQuestion, id: 'q3' }] })).toThrow()
+  })
+
+  it('accepts concept drafts using only fields the extraction prompt advertises', () => {
+    // Plain-prompt providers only see schemaSummary('change-concepts'); requiring more fields breaks them.
+    const conceptDraft = {
+      concepts: [{ id: 'session-cookies', name: 'Session cookies', summary: 'Cookies gate session access.' }],
+      beforeBehavior: 'Cookies were script-readable.', afterBehavior: 'Cookies are httpOnly.', importantSymbols: ['session.ts']
+    }
+    expect(changeConceptDraftSchema.parse(conceptDraft).concepts[0].prerequisite).toBe(false)
   })
 
   it('strictly validates semantic grading output', () => {

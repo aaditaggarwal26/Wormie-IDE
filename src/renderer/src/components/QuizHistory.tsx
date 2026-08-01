@@ -1,7 +1,14 @@
 import { useQuery } from '@tanstack/react-query'
-import { AlertCircle, CheckCircle2, Gauge, ShieldCheck } from 'lucide-react'
-import type { UnderstandingOverview } from '@shared/contracts'
+import { AlertCircle, CheckCircle2, Gauge, ShieldCheck, XCircle } from 'lucide-react'
+import type { UnderstandingHistoryEntry, UnderstandingOverview } from '@shared/contracts'
 import { masteryQueryKeys } from './useMasteryProfile'
+
+// Matches the KnowledgePanel outcome map: only "bypassed" gets the shield glyph.
+function outcomeIcon(outcome: UnderstandingHistoryEntry['outcome']): React.JSX.Element {
+  if (outcome === 'passed') return <CheckCircle2 size={12} />
+  if (outcome === 'bypassed') return <ShieldCheck size={12} />
+  return <XCircle size={12} />
+}
 
 export function QuizHistory({ compact = false }: { compact?: boolean }): React.JSX.Element {
   const { data: overview, error } = useQuery<UnderstandingOverview>({
@@ -32,7 +39,7 @@ export function QuizHistory({ compact = false }: { compact?: boolean }): React.J
       <div className="history-mastery">{overview.mastery.slice(0, 6).map((item) => <div key={item.conceptId}><span>{item.name}</span><b>{item.mastery}%</b></div>)}</div>
       {overview.history.map((entry) => (
         <article key={entry.id}>
-          <span className="history-outcome" data-outcome={entry.outcome}>{entry.outcome === 'passed' ? <CheckCircle2 size={12} /> : <ShieldCheck size={12} />}{entry.outcome}</span>
+          <span className="history-outcome" data-outcome={entry.outcome}>{outcomeIcon(entry.outcome)}{entry.outcome}</span>
           <div><b>{entry.title}</b><small>{entry.source === 'git_commit' ? 'Git commit' : 'AI proposal'} - {entry.significance} - {new Date(entry.completedAt).toLocaleString()}</small></div>
           <strong>{entry.score === null ? '--' : `${entry.score}%`}</strong>
         </article>

@@ -7,8 +7,8 @@ import type {
 } from '../../shared/contracts'
 import { STANDARD_DOMAINS, canonicalConcepts, resolveConcept, resolveOrRegisterConcept } from './catalog'
 import type { KnowledgeGraph } from './graph'
-import { applyEvidence } from './model'
-import type { MasteryRepository } from './repository'
+import { applyEvidence, projectConcept } from './model'
+import type { MasteryRepository, MasteryState } from './repository'
 import { applyMisconceptionEvidence } from './misconceptions'
 import { inferPreference, personalizationPrompt } from './personalization'
 import { scheduleReview } from './reviews'
@@ -16,6 +16,8 @@ import { applyRewardEvent } from './gamification'
 import { progressGoals } from './goals'
 import { createGoal } from './goals'
 import { forgottenTopicRisk } from './reviews'
+
+const canonicalIds = new Set(canonicalConcepts.map((concept) => concept.id))
 
 type ReviewDraft = { title: string; questions: Array<{ prompt: string; options: string[]; correctOption: number; difficulty: 'easy' | 'medium' | 'hard'; explanation: string }> }
 type InternalReview = { publicSession: ReviewSession; answerKey: Array<{ questionId: string; correctOption: number; explanation: string; difficulty: 'easy' | 'medium' | 'hard' }>; createdAt: number }
@@ -45,6 +47,7 @@ export type AssessmentEvidenceInput = {
 export class MasteryService {
   private reviewGenerator: ((prompt: string) => Promise<ReviewDraft>) | null = null
   private readonly reviewSessions = new Map<string, InternalReview>()
+  private projections: { key: string; value: Record<string, ConceptMastery> } | null = null
   constructor(
     readonly repository: MasteryRepository,
     private readonly graph: KnowledgeGraph,
@@ -110,10 +113,31 @@ export class MasteryService {
     return { acceptedEvidenceIds: pending.map((item) => item.id), conceptIds: [...new Set(pending.map((item) => item.conceptId))].sort() }
   }
 
+  /**
+   * Re-projects every assessed concept from raw evidence at read time. `applyEvidence` caches a projection
+   * frozen at write time, so without this a concept that goes quiet keeps an undecayed score forever.
+   * `projectConcept` carries the cached `scoreHistory` through untouched and only `applyEvidence` appends to
+   * it, so re-projecting neither loses nor duplicates history.
+   *
+   * Cost is O(concepts x evidence): a cold pass measured 6.1ms at the budgeted 850 items/student/year and
+   * 33.5ms at three years' accumulation. Memoized on (state write stamp, evidence count, UTC day), which
+   * drops repeat calls to 4.3ms / 14.7ms — the cost of `repository.read()`'s structuredClone alone — so the
+   * three endpoints a mastery tab render hits share one projection pass. Decay still lands at the next UTC
+   * day boundary, and any write bumps `updatedAt` so a fresh projection is never served stale.
+   */
+  private liveConcepts(state: MasteryState): Record<string, ConceptMastery> {
+    const now = this.clock()
+    const profile = state.profile
+    const key = `${state.updatedAt}:${Object.keys(profile.evidence).length}:${now.slice(0, 10)}`
+    if (this.projections?.key !== key) {
+      this.projections = { key, value: Object.fromEntries(Object.keys(profile.concepts).map((id) => [id, projectConcept(profile, id, now)])) }
+    }
+    return this.projections.value
+  }
+
   learningPlan(terms: string[]): { conceptIds: string[]; blockingConceptIds: string[]; diagnosticConceptIds: string[] } {
     const conceptIds = [...new Set(terms.slice(0, 20).map((term) => resolveOrRegisterConcept(term).id))].sort()
-    const profile = this.repository.read().profile
-    const summaries = new Map(Object.entries(profile.concepts))
+    const summaries = new Map(Object.entries(this.liveConcepts(this.repository.read())))
     const blocking = new Set<string>()
     const diagnostic = new Set<string>()
     for (const conceptId of conceptIds) {
@@ -127,17 +151,20 @@ export class MasteryService {
 
   promptContext(): { catalog: Array<{ id: string; name: string; prerequisiteIds: string[] }>; profile: ConceptMasterySummary[]; personalization: ReturnType<typeof personalizationPrompt> } {
     const state = this.repository.read()
-    const profile = state.profile
     return {
       catalog: canonicalConcepts.filter((concept) => concept.active).map(({ id, name, prerequisiteIds }) => ({ id, name, prerequisiteIds })),
-      profile: Object.values(profile.concepts).map(({ conceptId, mastery, confidence, status }) => ({ conceptId, mastery, confidence, status })).sort((left, right) => left.conceptId.localeCompare(right.conceptId)).slice(0, 100),
+      profile: Object.values(this.liveConcepts(state)).map(({ conceptId, mastery, confidence, status }) => ({ conceptId, mastery, confidence, status })).sort((left, right) => left.conceptId.localeCompare(right.conceptId)).slice(0, 100),
       personalization: personalizationPrompt(state.personalization)
     }
   }
 
   getOverview(): MasteryOverviewView {
     const state = this.repository.read()
-    const views = canonicalConcepts.map((concept) => this.conceptView(concept.id, state.profile.concepts[concept.id], state.reviews[concept.id]))
+    const concepts = this.liveConcepts(state)
+    // Off-catalog concepts count toward overall mastery: the evidence behind them is real graded work, and
+    // excluding it would render a student who studied mostly off-catalog terms as entirely unassessed.
+    const conceptIds = [...canonicalIds, ...Object.keys(concepts).filter((id) => !canonicalIds.has(id))]
+    const views = conceptIds.map((id) => this.conceptView(id, concepts[id], state.reviews[id]))
     const assessed = views.filter((view) => view.confidence > 0)
     const confidenceTotal = assessed.reduce((sum, view) => sum + view.confidence, 0)
     const overallMastery = confidenceTotal > 0 ? Math.round(assessed.reduce((sum, view) => sum + view.mastery * view.confidence, 0) / confidenceTotal) : null
@@ -169,9 +196,11 @@ export class MasteryService {
 
   getDomainSummaries(): DomainMasteryView[] {
     const state = this.repository.read()
+    const concepts = this.liveConcepts(state)
+    // DomainMasteryView excludes 'custom' by contract, so custom concepts stay out of the domain breakdown.
     return STANDARD_DOMAINS.map((domain) => {
       const definitions = canonicalConcepts.filter((concept) => concept.domain === domain)
-      const views = definitions.map((concept) => this.conceptView(concept.id, state.profile.concepts[concept.id], state.reviews[concept.id]))
+      const views = definitions.map((concept) => this.conceptView(concept.id, concepts[concept.id], state.reviews[concept.id]))
       const assessed = views.filter((view) => view.confidence > 0)
       const confidence = assessed.reduce((sum, view) => sum + view.confidence, 0)
       return {
@@ -186,18 +215,21 @@ export class MasteryService {
   }
 
   getConceptDetail(conceptId: string): ConceptDetailView {
-    const definition = resolveConcept(conceptId)
-    if (!definition) throw new Error('Concept not found.')
     const state = this.repository.read()
-    const mastery = state.profile.concepts[conceptId]
+    // An id with recorded evidence is valid even when the catalog cannot name it (a custom concept
+    // registered by an earlier process run), so only genuinely unknown ids are rejected.
+    if (!resolveConcept(conceptId) && !state.profile.concepts[conceptId]) throw new Error('Concept not found.')
+    const concepts = this.liveConcepts(state)
+    const mastery = concepts[conceptId]
     const plan = this.learningPlan([conceptId])
-    const viewFor = (id: string) => this.conceptView(id, state.profile.concepts[id], state.reviews[id])
+    const viewFor = (id: string) => this.conceptView(id, concepts[id], state.reviews[id])
     const review = state.reviews[conceptId] ?? null
     const status = this.conceptView(conceptId, mastery, review).status
+    const inGraph = Boolean(this.graph.get(conceptId))
     const recommendedAction: ConceptDetailView['recommendedAction'] = plan.blockingConceptIds.length ? 'learn-prerequisites' : plan.diagnosticConceptIds.length ? 'take-diagnostic' : status === 'review_due' ? 'start-review' : !mastery || mastery.mastery < 70 ? 'keep-practicing' : 'continue'
     return {
       concept: viewFor(conceptId), reasons: mastery?.reasons ?? ['No assessment evidence has been recorded yet.'],
-      prerequisites: this.graph.prerequisites(conceptId).map(viewFor), dependents: this.graph.dependents(conceptId).map(viewFor),
+      prerequisites: inGraph ? this.graph.prerequisites(conceptId).map(viewFor) : [], dependents: inGraph ? this.graph.dependents(conceptId).map(viewFor) : [],
       blockingPrerequisiteIds: plan.blockingConceptIds, diagnosticPrerequisiteIds: plan.diagnosticConceptIds,
       evidence: this.getEvidencePage({ conceptId, page: 1, pageSize: 50 }).items,
       scoreHistory: mastery?.scoreHistory ?? [], misconceptions: Object.values(state.misconceptions).filter((item) => item.conceptId === conceptId).sort((a, b) => b.lastSeenAt.localeCompare(a.lastSeenAt)),
@@ -223,9 +255,10 @@ export class MasteryService {
   getReviews(): ReviewQueueItem[] {
     const state = this.repository.read()
     const now = this.clock()
+    const concepts = this.liveConcepts(state)
     return Object.values(state.reviews).map((review) => {
       const risk = forgottenTopicRisk(review, now)
-      return { concept: this.conceptView(review.conceptId, state.profile.concepts[review.conceptId], review), review, overdueDays: risk.overdueDays, forgottenRisk: risk.risk }
+      return { concept: this.conceptView(review.conceptId, concepts[review.conceptId], review), review, overdueDays: risk.overdueDays, forgottenRisk: risk.risk }
     }).sort((a, b) => a.review.nextReviewAt.localeCompare(b.review.nextReviewAt))
   }
 
@@ -271,8 +304,12 @@ export class MasteryService {
   }
 
   private conceptView(conceptId: string, mastery?: ConceptMastery, review?: import('../../shared/contracts').ReviewState): MasteryConceptView {
-    const definition = resolveConcept(conceptId)
-    if (!definition) throw new Error('Concept not found.')
+    // Never throws: every list endpoint funnels through here, and one unresolvable id used to take the whole
+    // endpoint down. An unnamed placeholder is strictly better than an empty mastery tab.
+    const definition = resolveConcept(conceptId) ?? {
+      name: 'Unrecognized concept', description: 'This concept is not in the bundled taxonomy on this device.',
+      domain: 'custom' as const, depth: 'intermediate' as const
+    }
     const due = review && Date.parse(review.nextReviewAt) <= Date.parse(this.clock())
     return {
       conceptId, name: definition.name, description: definition.description, domain: definition.domain, depth: definition.depth,

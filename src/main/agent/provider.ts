@@ -1,8 +1,8 @@
 import { promises as fs } from 'node:fs'
 import path from 'node:path'
 import { createOpenAICompatible } from '@ai-sdk/openai-compatible'
-import { generateObject, generateText, type ModelMessage } from 'ai'
-import type { ZodType } from 'zod'
+import { defaultSettingsMiddleware, generateObject, generateText, streamText, wrapLanguageModel, type LanguageModel, type ModelMessage } from 'ai'
+import { z, type ZodType } from 'zod'
 import type { AgentConfig, AgentModelOption } from '../../shared/contracts'
 import type { CodexAppServer, CodexSession } from './codexAppServer'
 
@@ -13,6 +13,8 @@ export type GenerateStructuredOptions = {
   deltaPrompt?: string
   imagePaths?: string[]
   onUsage?: (usage: ModelUsage) => void
+  /** Streams raw model text to the renderer. Set it and the turn streams instead of buffering. */
+  onDelta?: (text: string, reset?: boolean) => void
 }
 
 export type ModelUsage = {
@@ -88,8 +90,10 @@ export function schemaSummary(kind: ModelOperation): string {
   "requestScope": "micro" | "small" | "medium" | "large",
   "concepts": [{ "id": string, "name": string, "whyItMatters": string, "mentalModel": string, "commonMistake": string }],
   "lessonSummary": string,
-  "quiz": [{ "conceptId": string, "prompt": string, "options": [string, string, string], "correctOption": integer, "difficulty": "easy" | "medium" | "hard", "explanation": string }]
-}`
+  "quiz": [{ "prompt": string, "options": [string, string, string], "correctOption": integer, "explanation": string, "conceptId"?: string, "difficulty"?: "easy" | "medium" | "hard", "type"?: "multiple_choice" | "true_false" | "predict_behavior" | "spot_the_bug" }]
+}
+Set "conceptId" to the "id" of the concept above that the question tests.
+Label "difficulty" and "type" honestly; "true_false" questions must supply exactly two options.`
   }
 
   if (kind === 'guidance') return `{
@@ -140,6 +144,50 @@ For action "update", edits are required and content must be omitted.`
 }`
 }
 
+export function isRetryableModelError(error: unknown): boolean {
+  if (!(error instanceof Error) || error.name === 'AbortError') return false
+  const statusCode = (error as Error & { statusCode?: unknown }).statusCode
+  return statusCode === 429 || (typeof statusCode === 'number' && statusCode >= 500 && statusCode < 600)
+}
+
+export function isStructuredOutputRejection(error: unknown): boolean {
+  if (!(error instanceof Error)) return false
+  const statusCode = (error as Error & { statusCode?: unknown }).statusCode
+  if (statusCode !== 400 && statusCode !== 422) return false
+  const responseBody = (error as Error & { responseBody?: unknown }).responseBody
+  return /response_format|json_schema|structured output/i.test(`${error.message} ${typeof responseBody === 'string' ? responseBody : ''}`)
+}
+
+function abortableDelay(ms: number, signal: AbortSignal): Promise<void> {
+  return new Promise((resolve, reject) => {
+    const abort = () => {
+      clearTimeout(timer)
+      reject(new DOMException('The AI request was cancelled.', 'AbortError'))
+    }
+    const timer = setTimeout(() => {
+      signal.removeEventListener('abort', abort)
+      resolve()
+    }, ms)
+    signal.addEventListener('abort', abort, { once: true })
+  })
+}
+
+export async function retryWithJitter<T>(
+  operation: () => Promise<T>,
+  signal: AbortSignal,
+  maxRetries = 2,
+  delayFor: (attempt: number) => number = (attempt) => 2 ** attempt * 500 + Math.floor(Math.random() * 500)
+): Promise<T> {
+  for (let attempt = 0; ; attempt += 1) {
+    try {
+      return await operation()
+    } catch (error) {
+      if (signal.aborted || attempt >= maxRetries || !isRetryableModelError(error)) throw error
+      await abortableDelay(delayFor(attempt), signal)
+    }
+  }
+}
+
 export class ModelGateway {
   constructor(
     private readonly config: AgentConfig,
@@ -175,7 +223,8 @@ export class ModelGateway {
           session: options.session,
           deltaPrompt: options.deltaPrompt ? `${options.deltaPrompt}${outputReminder}` : undefined,
           imagePaths: options.imagePaths,
-          onUsage: options.onUsage
+          onUsage: options.onUsage,
+          onDelta: options.onDelta && ((text: string) => options.onDelta?.(text))
         }
       )
     }
@@ -192,8 +241,25 @@ export class ModelGateway {
     const model = provider(this.config.model)
     const maxOutputTokens = kind === 'proposal' ? 32_000 : kind === 'understanding-quiz' ? 12_000 : kind === 'workspace-step' ? 12_000 : 8_000
     const imagePaths = options?.imagePaths ?? []
+    const requestedPrompt = `${prompt}\n\nReturn exactly this JSON shape:\n${schemaSummary(kind)}`
+    const onDelta = options?.onDelta
+    // Shared across the structured attempt and its plain-prompt fallback so a re-stream
+    // marks its first delta as a reset instead of appending to the renderer's buffer.
+    const streamState = { streamed: false }
 
     try {
+      if (onDelta) {
+        // generateObject buffers the whole turn, so a streaming caller gets the same
+        // json response format through middleware and reads the raw text as it arrives.
+        const structuredModel = wrapLanguageModel({
+          model,
+          middleware: defaultSettingsMiddleware({
+            settings: { responseFormat: { type: 'json', schema: z.toJSONSchema(schema), name: 'response' } }
+          })
+        })
+        const streamed = await this.stream(structuredModel, requestedPrompt, imagePaths, maxOutputTokens, signal, options, streamState)
+        return schema.parse(extractJson(streamed))
+      }
       const result = await generateObject({
         model,
         schema,
@@ -207,34 +273,82 @@ export class ModelGateway {
       reportAiSdkUsage(result.usage, options?.onUsage)
       return result.object
     } catch (error) {
-      if (signal.aborted) throw error
-      // Some OpenAI-compatible servers reject json_schema response formats;
-      // fall back to prompting for the shape and parsing the raw text.
+      // Some OpenAI-compatible servers reject json_schema response formats and weaker models
+      // return unparseable objects; both recover by prompting for the shape and parsing raw text.
+      // A rate limit or a dead server will not, so it fails here instead of paying for a retry.
+      if (signal.aborted || isRetryableModelError(error)) throw error
     }
 
-    const requestedPrompt = `${prompt}\n\nReturn exactly this JSON shape:\n${schemaSummary(kind)}`
-    const first = await generateText({
-      model,
-      system: baseInstructions,
-      ...(imagePaths.length
-        ? { messages: await userMessageWithImages(requestedPrompt, imagePaths) }
-        : { prompt: requestedPrompt }),
-      abortSignal: signal,
-      maxOutputTokens
-    })
-    reportAiSdkUsage(first.usage, options?.onUsage)
-    const parsed = schema.safeParse(extractJson(first.text))
+    const firstText = onDelta
+      ? await this.stream(model, requestedPrompt, imagePaths, maxOutputTokens, signal, options, streamState)
+      : await (async () => {
+          const first = await generateText({
+            model,
+            system: baseInstructions,
+            ...(imagePaths.length
+              ? { messages: await userMessageWithImages(requestedPrompt, imagePaths) }
+              : { prompt: requestedPrompt }),
+            abortSignal: signal,
+            maxOutputTokens
+          })
+          reportAiSdkUsage(first.usage, options?.onUsage)
+          return first.text
+        })()
+    const parsed = schema.safeParse(extractJson(firstText))
     if (parsed.success) return parsed.data
 
     const repair = await generateText({
       model,
       system: baseInstructions,
-      prompt: `Repair the following invalid ${kind} JSON so it matches the required shape. Preserve its meaning, return JSON only.\n\nRequired shape:\n${schemaSummary(kind)}\n\nInvalid output:\n${first.text.slice(0, 80_000)}`,
+      prompt: `Repair the following invalid ${kind} JSON so it matches the required shape. Preserve its meaning, return JSON only.\n\nRequired shape:\n${schemaSummary(kind)}\n\nInvalid output:\n${firstText.slice(0, 80_000)}`,
       abortSignal: signal,
       maxOutputTokens
     })
     reportAiSdkUsage(repair.usage, options?.onUsage)
     return schema.parse(extractJson(repair.text))
+  }
+
+  private stream(
+    model: LanguageModel,
+    prompt: string,
+    imagePaths: string[],
+    maxOutputTokens: number,
+    signal: AbortSignal,
+    options: GenerateStructuredOptions | undefined,
+    streamState: { streamed: boolean }
+  ): Promise<string> {
+    return retryWithJitter(async () => {
+      const result = streamText({
+        model,
+        system: baseInstructions,
+        ...(imagePaths.length
+          ? { messages: await userMessageWithImages(prompt, imagePaths) }
+          : { prompt }),
+        abortSignal: signal,
+        maxOutputTokens,
+        maxRetries: 0,
+        onError: () => undefined
+      })
+      let text = ''
+      let attemptStreamed = false
+      for await (const part of result.fullStream) {
+        if (part.type === 'text-delta') {
+          text += part.text
+          if (part.text) {
+            // A retried attempt restarts the text; tell the renderer to reset its buffer.
+            options?.onDelta?.(part.text, streamState.streamed && !attemptStreamed)
+            attemptStreamed = true
+            streamState.streamed = true
+          }
+        } else if (part.type === 'error') {
+          throw part.error
+        } else if (part.type === 'abort') {
+          throw new DOMException('The AI request was cancelled.', 'AbortError')
+        }
+      }
+      reportAiSdkUsage(await result.usage, options?.onUsage)
+      return text
+    }, signal)
   }
 }
 

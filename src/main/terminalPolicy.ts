@@ -178,6 +178,22 @@ export function blockedAiCommand(command: string): string | null {
   return null
 }
 
+export function blockedTabCompletion(line: string): string | null {
+  for (const match of line.matchAll(/([^\s|;&]*)\t/g)) {
+    const token = match[1]
+    const partial = commandName(token)
+    if (!partial || !token.toLowerCase().endsWith(partial)) continue
+    for (const executable of blockedAiExecutables) {
+      if (executable === partial || !executable.startsWith(partial)) continue
+      const completedToken = token.slice(0, token.length - partial.length) + executable
+      const completedLine = `${line.slice(0, match.index)}${completedToken} ${line.slice(match.index + match[0].length)}`
+      const blocked = blockedAiCommand(completedLine)
+      if (blocked) return blocked
+    }
+  }
+  return null
+}
+
 export function restrictedTerminalEnvironment(environment: NodeJS.ProcessEnv): NodeJS.ProcessEnv {
   return Object.fromEntries(Object.entries(environment).filter(([key]) => !blockedEnvironmentKeys.has(key.toUpperCase())))
 }
@@ -231,7 +247,7 @@ export class TerminalCommandGuard {
           continue
         }
 
-        const denied = blockedAiCommand(logicalLine)
+        const denied = blockedAiCommand(logicalLine) ?? blockedTabCompletion(logicalLine)
         if (denied) {
           blocked.push(denied)
           forwarded += '\u0003'
@@ -266,7 +282,7 @@ export class TerminalCommandGuard {
           this.line = this.line.slice(0, this.cursor - 1) + this.line.slice(this.cursor)
           this.cursor -= 1
         }
-      } else if (character >= ' ') {
+      } else if (character >= ' ' || character === '\t') {
         this.line = this.line.slice(0, this.cursor) + character + this.line.slice(this.cursor)
         this.cursor += 1
       }

@@ -168,7 +168,7 @@ export function AgentDiffReview({
           bracketPairColorization: { enabled: true },
           diffAlgorithm: 'advanced',
           enableSplitViewResizing: false,
-          fontFamily: "'Cascadia Code', 'SFMono-Regular', Consolas, monospace",
+          fontFamily: 'ui-monospace, "Cascadia Code", "SF Mono", Menlo, Consolas, monospace',
           fontLigatures: true,
           fontSize: 13,
           hideUnchangedRegions: { enabled: true, contextLineCount: 4, minimumLineCount: 10, revealLineCount: 12 },

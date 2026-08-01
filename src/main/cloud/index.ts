@@ -2,6 +2,7 @@ import { createHash, randomUUID } from 'node:crypto'
 import { promises as fs } from 'node:fs'
 import path from 'node:path'
 import { app, clipboard, dialog, ipcMain, shell, type IpcMainInvokeEvent } from 'electron'
+import Store from 'electron-store'
 import { createClient } from '@supabase/supabase-js'
 import { z } from 'zod'
 import {
@@ -26,11 +27,12 @@ import {
 import { createAssignmentPackage, importAssignmentPackage } from '../assignments/package'
 import { assignmentSubmissionSchema, validateAssignmentSubmission } from '../assignments/submission'
 import { assignmentManifestSchema } from '../assignments/schema'
+import { isStudentWorkspaceRoot } from '../assignments/studentWorkspace'
 import { assignmentBucket, assignmentSubmissionBucket, supabasePublishableKey, supabaseUrl } from './config'
 import { inviteCodeFrom } from './invite'
 import { authCallback, authCallbackUrl, authTokensFromLink, passwordResetCallbackUrl, type AuthCallback } from './oauth'
 import { SecureAuthStorage } from './secureAuthStorage'
-import { MasterySyncQueue, type MasterySyncEvent } from './masterySync'
+import { buildMasteryEvents, readMasteryProfile, MasterySyncQueue, type MasterySyncEvent } from './masterySync'
 import { AiAnalyticsSyncQueue, isoTimestampSchema, type AiAnalyticsSyncEvent } from './aiAnalyticsSync'
 import { AssignmentProgressSyncQueue, type AssignmentProgressSyncEvent } from './assignmentProgressSync'
 import { classroomUpdateSchema } from './classroomDetails'
@@ -44,6 +46,7 @@ const credentialsSchema = z.object({
 }).strict()
 const emailSchema = z.email().max(320).transform((value) => value.trim().toLowerCase())
 const passwordSchema = z.string().min(8).max(128)
+const masteryMarksSchema = z.record(z.string(), z.string())
 const createClassroomSchema = z.object({
   name: z.string().trim().min(1).max(120),
   description: z.string().trim().max(1000)
@@ -144,7 +147,14 @@ function isMissingRosterRpc(error: unknown): boolean {
   return Boolean(error && typeof error === 'object' && 'code' in error && (error.code === 'PGRST202' || error.code === '42883'))
 }
 
-function authError(error: unknown, action: 'sign-in' | 'sign-up'): Error {
+const authErrorFallbacks = {
+  'sign-in': 'Could not sign in.',
+  'sign-up': 'Could not create your account.',
+  'reset-password': 'Could not send the password reset email.',
+  'resend-confirmation': 'Could not resend the confirmation email.'
+} as const
+
+function authError(error: unknown, action: keyof typeof authErrorFallbacks): Error {
   const code = error && typeof error === 'object' && 'code' in error && typeof error.code === 'string' ? error.code : null
   if (code === 'invalid_credentials') {
     return new Error("We couldn't sign you in. Check your email and password, or create an account first.")
@@ -164,7 +174,7 @@ function authError(error: unknown, action: 'sign-in' | 'sign-up'): Error {
   if (code === 'signup_disabled') {
     return new Error('New account creation is currently unavailable.')
   }
-  return cleanError(error, action === 'sign-in' ? 'Could not sign in.' : 'Could not create your account.')
+  return cleanError(error, authErrorFallbacks[action])
 }
 
 function authState(user: { id: string; email?: string | null } | null, emailConfirmationRequired = false, passwordResetRequired = false): CloudAuthState {
@@ -209,6 +219,8 @@ export function registerCloudHandlers(
       storage: new SecureAuthStorage()
     }
   })
+  const preferences = new Store<{ offline?: boolean; masteryMarks?: Record<string, string> }>({ name: 'cloud-preferences' })
+  const masterySyncIntervalMs = 5 * 60_000
   let callbackExchange = Promise.resolve()
   let passwordRecoveryEvent = false
   client.auth.onAuthStateChange((event) => {
@@ -257,7 +269,12 @@ export function registerCloudHandlers(
     if (!isTrustedSender(event)) throw new Error('Cloud access was denied for this window.')
   }
 
+  function isOffline(): boolean {
+    return preferences.get('offline') === true
+  }
+
   async function requireUser(): Promise<{ id: string; email: string }> {
+    if (isOffline()) throw new Error('Classrooms are unavailable in offline mode. Sign in to use them again.')
     const { data, error } = await client.auth.getUser()
     if (error || !data.user?.email) throw new Error('Sign in to use classrooms.')
     return { id: data.user.id, email: data.user.email }
@@ -268,6 +285,38 @@ export function registerCloudHandlers(
     if (user.id !== event.studentId) throw new Error('The mastery event belongs to a different account.')
     const { error } = await client.rpc('record_classroom_mastery_event', { event_payload: event })
     if (error) throw cleanError(error, 'Could not synchronize classroom mastery.')
+  }
+
+  /**
+   * Queues every local assessment the student has not sent to each classroom they are enrolled in, then
+   * flushes the queue through record_classroom_mastery_event. Building and sending are separate on purpose:
+   * an offline or signed-out session still queues nothing new (no membership list) but never drops what is
+   * already queued, and a failed send stays queued for the next call.
+   */
+  async function syncClassroomMastery(): Promise<void> {
+    if (isOffline()) return
+    const session = await client.auth.getUser()
+    const studentId = session.data.user?.id
+    if (!studentId) return
+    const profile = readMasteryProfile()
+    if (profile) {
+      const memberships = await client.from('classroom_members').select('classroom_id').eq('user_id', studentId).eq('role', 'student')
+      if (!memberships.error) {
+        const marks = masteryMarksSchema.safeParse(preferences.get('masteryMarks')).data ?? {}
+        const now = new Date().toISOString()
+        const next = { ...marks }
+        for (const row of z.array(z.object({ classroom_id: z.uuid() })).parse(memberships.data ?? [])) {
+          const since = marks[row.classroom_id] ?? null
+          for (const masteryEvent of buildMasteryEvents(profile, { classroomId: row.classroom_id, studentId, since, now })) {
+            masteryQueue.enqueue(masteryEvent)
+            // The mark advances at queue time, not at send time: the queue itself owns the retry.
+            if (!next[row.classroom_id] || masteryEvent.completedAt > next[row.classroom_id]) next[row.classroom_id] = masteryEvent.completedAt
+          }
+        }
+        preferences.set('masteryMarks', next)
+      }
+    }
+    await masteryQueue.flush(sendMasteryEvent)
   }
 
   async function sendAiAnalyticsEvent(event: AiAnalyticsSyncEvent): Promise<void> {
@@ -482,6 +531,7 @@ export function registerCloudHandlers(
 
   ipcMain.handle(IPC_CHANNELS.cloudGetAuth, async (event): Promise<CloudAuthState> => {
     assertTrusted(event)
+    if (isOffline()) return { user: null, offline: true }
     await callbackExchange
     const { data, error } = await client.auth.getSession()
     if (error) throw cleanError(error, 'Could not restore your account session.')
@@ -505,6 +555,7 @@ export function registerCloudHandlers(
       }
     })
     if (error) throw authError(error, 'sign-up')
+    if (data.session?.user) preferences.delete('offline')
     return authState(data.session?.user ?? null, Boolean(data.user && !data.session))
   })
 
@@ -513,6 +564,9 @@ export function registerCloudHandlers(
     const credentials = credentialsSchema.parse(input)
     const { data, error } = await client.auth.signInWithPassword(credentials)
     if (error) throw authError(error, 'sign-in')
+    preferences.delete('offline')
+    // Anything recorded while signed out or offline drains here.
+    void syncClassroomMastery().catch(() => undefined)
     return authState(data.user)
   })
 
@@ -575,6 +629,33 @@ export function registerCloudHandlers(
     await shell.openExternal(authorizationUrl.toString())
   })
 
+  ipcMain.handle(IPC_CHANNELS.cloudResetPassword, async (event, input: string): Promise<void> => {
+    assertTrusted(event)
+    const { error } = await client.auth.resetPasswordForEmail(emailSchema.parse(input), { redirectTo: passwordResetCallbackUrl })
+    if (error) throw authError(error, 'reset-password')
+  })
+
+  ipcMain.handle(IPC_CHANNELS.cloudResendConfirmation, async (event, input: string): Promise<void> => {
+    assertTrusted(event)
+    const { error } = await client.auth.resend({ type: 'signup', email: emailSchema.parse(input), options: { emailRedirectTo: authCallbackUrl } })
+    if (error) throw authError(error, 'resend-confirmation')
+  })
+
+  ipcMain.handle(IPC_CHANNELS.cloudSetOffline, async (event, enabled: boolean): Promise<CloudAuthState> => {
+    assertTrusted(event)
+    if (typeof enabled !== 'boolean') throw new Error('The offline mode request is invalid.')
+    if (enabled) {
+      preferences.set('offline', true)
+      return { user: null, offline: true }
+    }
+    // Restore the session before clearing the preference, so a failed attempt (e.g. no
+    // network) leaves the app in offline mode on the next launch instead of half-signed-out.
+    const { data, error } = await client.auth.getSession()
+    if (error) throw cleanError(error, 'Could not restore your account session.')
+    preferences.delete('offline')
+    return authState(data.session?.user ?? null)
+  })
+
   ipcMain.handle(IPC_CHANNELS.cloudSignOut, async (event): Promise<void> => {
     assertTrusted(event)
     const { error } = await client.auth.signOut()
@@ -584,6 +665,7 @@ export function registerCloudHandlers(
   ipcMain.handle(IPC_CHANNELS.cloudListClassrooms, async (event): Promise<Classroom[]> => {
     assertTrusted(event)
     await requireUser()
+    void syncClassroomMastery().catch(() => undefined)
     return listClassrooms()
   })
 
@@ -691,7 +773,8 @@ export function registerCloudHandlers(
     assertTrusted(event)
     const id = z.uuid().parse(classroomId)
     await requireUser()
-    await masteryQueue.flush(sendMasteryEvent)
+    // Send this device's own evidence first so a student reading the tab sees their own work land.
+    await syncClassroomMastery().catch(() => undefined)
     const [masteryResult, eventsResult] = await Promise.all([
       client.from('classroom_mastery').select('classroom_id,student_id,concept_id,concept_name,mastery,attempts,correct,updated_at').eq('classroom_id', id).order('updated_at', { ascending: false }),
       client.from('classroom_mastery_events').select('student_id,assignment_id,quiz_id,attempt,score,passed,title,completed_at').eq('classroom_id', id).order('completed_at', { ascending: false }).limit(100)
@@ -844,6 +927,7 @@ export function registerCloudHandlers(
     const request = publishSchema.parse(input)
     const activeRoot = getWorkspaceRoot()
     if (!activeRoot || !samePath(activeRoot, request.workspaceRoot)) throw new Error('The active workspace changed. Open the assignment again before publishing.')
+    if (await isStudentWorkspaceRoot(activeRoot)) throw new Error('Student assignment copies cannot be published as classroom assignments.')
     const user = await requireUser()
     const assignmentPackage = await createAssignmentPackage(activeRoot)
     const cloudAssignmentId = randomUUID()
@@ -927,6 +1011,10 @@ export function registerCloudHandlers(
       await fs.rm(temporaryDirectory, { recursive: true, force: true }).catch(() => undefined)
     }
   })
+
+  // A student who never opens the classroom portal still reports in, and a queue that failed while
+  // the network was down drains without needing the user to do anything.
+  setInterval(() => void syncClassroomMastery().catch(() => undefined), masterySyncIntervalMs).unref()
 
   return {
     recordUnderstandingCompletion,

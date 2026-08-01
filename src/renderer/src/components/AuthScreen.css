@@ -1,0 +1,64 @@
+/* AuthScreen additions: forgot-password, resend-confirmation, offline entry.
+   Base auth-* layout lives in styles.css; only new UI is styled here. */
+
+.auth-forgot {
+  width: 100%;
+  margin-top: 12px;
+  border: 0;
+  padding: 4px 0;
+  color: var(--muted);
+  background: none;
+  font-size: 12px;
+  text-align: center;
+  transition: color 120ms ease;
+}
+.auth-forgot:hover:not(:disabled) { color: var(--acid); }
+
+.auth-mode-switch svg { vertical-align: -2px; margin-right: 5px; }
+
+.auth-resend {
+  display: inline-flex;
+  gap: 5px;
+  align-items: center;
+  flex: 0 0 auto;
+  margin-left: auto;
+  padding: 4px 9px;
+  border: 1px solid var(--accent-border);
+  border-radius: var(--r-sm);
+  color: var(--accent-text);
+  background: var(--accent-surface);
+  font-size: 11px;
+  white-space: nowrap;
+  transition: background 120ms ease;
+}
+.auth-resend:hover:not(:disabled) { background: var(--accent-surface-hover); }
+.auth-resend:disabled { opacity: .55; }
+
+.auth-offline {
+  margin-top: 22px;
+  padding-top: 20px;
+  border-top: 1px solid var(--line-soft);
+}
+.auth-offline-btn {
+  display: flex;
+  gap: 8px;
+  align-items: center;
+  justify-content: center;
+  width: 100%;
+  height: 38px;
+  border: 1px solid var(--line-bright);
+  border-radius: var(--r-md);
+  color: var(--text);
+  background: var(--surface-raised);
+  font-size: 13px;
+  transition: background 120ms ease, border-color 120ms ease;
+}
+.auth-offline-btn:hover:not(:disabled) { border-color: var(--acid-dim); background: var(--hover); }
+.auth-offline-btn svg { color: var(--muted); }
+.auth-offline p {
+  margin: 9px 0 0;
+  color: var(--faint);
+  font-size: 11.5px;
+  line-height: 1.5;
+  text-align: center;
+}

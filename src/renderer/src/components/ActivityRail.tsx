@@ -1,4 +1,4 @@
-import { Braces, ClipboardCheck, FolderTree, GitBranch, Search, Settings2 } from 'lucide-react'
+import { BookOpenText, Braces, ClipboardCheck, FolderTree, GitBranch, Search, Settings2 } from 'lucide-react'
 import { useWorkbench } from '@/store/workbench'
 import { activityIdsForMode, type IdeActivityId } from './activityItems'
 import { BrandLogo } from './BrandLogo'
@@ -11,7 +11,7 @@ const activityDefinitions: Record<IdeActivityId, { id: IdeActivityId; label: str
   assignments: { id: 'assignments', label: 'Assignment', icon: ClipboardCheck }
 }
 
-export function ActivityRail({ assignmentMode }: { assignmentMode: boolean }): React.JSX.Element {
+export function ActivityRail({ assignmentMode = false }: { assignmentMode?: boolean }): React.JSX.Element {
   const activity = useWorkbench((state) => state.activity)
   const setActivity = useWorkbench((state) => state.setActivity)
   const activities = activityIdsForMode(assignmentMode).map((id) => activityDefinitions[id])
@@ -35,6 +35,17 @@ export function ActivityRail({ assignmentMode }: { assignmentMode: boolean }): R
           </button>
         ))}
       </div>
+
+      <button
+        className="activity-button activity-knowledge"
+        data-active={activity === 'learning'}
+        onClick={() => setActivity('learning')}
+        title="Knowledge"
+        type="button"
+      >
+        <BookOpenText size={19} strokeWidth={1.7} />
+        <span className="sr-only">Knowledge</span>
+      </button>
 
       <button
         className="activity-button activity-settings"

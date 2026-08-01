@@ -1,6 +1,6 @@
 import path from 'node:path'
 import { randomUUID } from 'node:crypto'
-import { app, BrowserWindow, dialog, ipcMain, shell, type IpcMainEvent, type IpcMainInvokeEvent } from 'electron'
+import { app, BrowserWindow, dialog, ipcMain, screen, shell, type IpcMainEvent, type IpcMainInvokeEvent } from 'electron'
 import Store from 'electron-store'
 import { registerAgentHandlers, type AgentClassroomAnalyticsInput, type AgentClassroomAnalyticsScope } from './agent'
 import { registerAssignmentHandlers } from './assignments'
@@ -11,6 +11,7 @@ import type { AppPreferences } from './preferences'
 import { registerTerminalHandlers } from './terminal'
 import { UnderstandingController } from './understanding'
 import { UnderstandingRepository } from './understanding/store'
+import { safeStoragePrivateQuestionCrypto } from './understanding/secureQuestionStorage'
 import { registerEditorRecoveryHandlers } from './editorRecovery'
 import { MasteryRepository } from './mastery/repository'
 import { MasteryService } from './mastery/service'
@@ -44,7 +45,7 @@ const assignmentProgressSyncStore = new Store<{ queue?: unknown }>({ name: 'assi
 const assignmentProgressSyncQueue = new AssignmentProgressSyncQueue(assignmentProgressSyncStore)
 let workspacePurpose: WorkspacePurpose = 'sandbox'
 let activeAssignmentContext: (ClassroomAssignmentContext & { userId: string }) | null = null
-const understandingRepository = new UnderstandingRepository(understandingStore)
+const understandingRepository = new UnderstandingRepository(understandingStore, safeStoragePrivateQuestionCrypto)
 const masteryStore = new Store({ name: 'mastery-state' })
 const masteryRepository = new MasteryRepository(masteryStore, Object.values(understandingRepository.read().mastery))
 const mastery = new MasteryService(masteryRepository, new KnowledgeGraph(canonicalConcepts))
@@ -114,11 +115,31 @@ app.on('open-url', (event, url) => {
   else queueClassroomInvite(url)
 })
 
+function restoredWindowPosition(
+  bounds: { x?: number; y?: number; width?: number; height?: number } | undefined,
+  width: number,
+  height: number
+): { x: number; y: number } | null {
+  const x = bounds?.x
+  const y = bounds?.y
+  if (typeof x !== 'number' || typeof y !== 'number') return null
+  const visible = screen.getAllDisplays().some(({ workArea }) =>
+    x < workArea.x + workArea.width &&
+    x + width > workArea.x &&
+    y >= workArea.y &&
+    y < workArea.y + workArea.height)
+  return visible ? { x, y } : null
+}
+
 function createWindow(): void {
   const savedBounds = store.get('windowBounds')
+  const width = savedBounds?.width ?? 1440
+  const height = savedBounds?.height ?? 900
+  const position = restoredWindowPosition(savedBounds, width, height)
   const mainWindow = new BrowserWindow({
-    width: savedBounds?.width ?? 1440,
-    height: savedBounds?.height ?? 900,
+    width,
+    height,
+    ...(position ?? {}),
     minWidth: 1040,
     minHeight: 680,
     title: 'Wormie',
@@ -163,8 +184,7 @@ function createWindow(): void {
     mainWindow.show()
   })
   mainWindow.on('close', (event) => {
-    const { width, height } = mainWindow.getBounds()
-    store.set('windowBounds', { width, height })
+    store.set('windowBounds', mainWindow.getBounds())
     if (allowClose || mainWindow.webContents.isDestroyed()) return
     event.preventDefault()
     if (closeRequestPending) return

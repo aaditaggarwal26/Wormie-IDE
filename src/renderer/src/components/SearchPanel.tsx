@@ -10,10 +10,16 @@ import type {
 import { useWorkbench } from '@/store/workbench'
 import * as monaco from 'monaco-editor'
 import { workspacePathToFileUri } from '@/typescript/fileUri'
+import { fileGlyph } from './fileIcons'
+import './SearchPanel.css'
 
 type SearchPanelProps = {
   workspace: WorkspaceSnapshot | null
   onOpenFile: (filePath: string, line: number) => void
+  /** Accepted but unused: the panel drives its own search now instead of the caller. */
+  busy?: boolean
+  results?: unknown[]
+  onSearch?: (query: string) => void
 }
 
 function globs(value: string): string[] {
@@ -145,6 +151,16 @@ export function SearchPanel({ workspace, onOpenFile }: SearchPanelProps): React.
     }
   }, [documents, response, runSearch, workspace])
 
+  // Replace all rewrites every matching file on disk in one shot, so it asks first.
+  const replaceEverything = useCallback(() => {
+    if (!workspace || allMatchIds.length === 0) return
+    const confirmed = window.confirm(
+      `Replace all ${allMatchIds.length} match${allMatchIds.length === 1 ? '' : 'es'} of "${query.trim()}" with "${replacement}" across ${workspace.name}? Files are rewritten on disk.`
+    )
+    if (!confirmed) return
+    void applyReplacement(new Set(allMatchIds))
+  }, [allMatchIds, applyReplacement, query, replacement, workspace])
+
   function toggleMatch(id: string): void {
     setSelected((current) => {
       const next = new Set(current)
@@ -211,13 +227,14 @@ export function SearchPanel({ workspace, onOpenFile }: SearchPanelProps): React.
         {response && response.totalMatches > 0 && (
           <div className="search-summary">
             <span>{response.totalMatches} matches in {response.files.length} files{response.truncated ? ' (limited)' : ''}</span>
-            {showReplace && <button disabled={replaceBusy} onClick={() => void applyReplacement(new Set(allMatchIds))} type="button">Replace all</button>}
+            {showReplace && <button disabled={replaceBusy} onClick={replaceEverything} type="button">Replace all</button>}
           </div>
         )}
         {response?.files.map((file) => {
           const fileIds = file.matches.map((match) => `${file.path}:${match.id}`)
           const fileSelected = fileIds.every((id) => selected.has(id))
           const isCollapsed = collapsed.has(file.path)
+          const { icon: Glyph, color } = fileGlyph(file.relativePath.split(/[\\/]/).pop() ?? file.relativePath)
           return (
             <section className="search-file-group" key={file.path}>
               <div className="search-file-heading">
@@ -233,6 +250,7 @@ export function SearchPanel({ workspace, onOpenFile }: SearchPanelProps): React.
                   return next
                 })} type="button">
                   {isCollapsed ? <ChevronRight size={13} /> : <ChevronDown size={13} />}
+                  <Glyph size={13} style={color ? { color } : undefined} />
                   <span>{file.relativePath}</span><b>{file.matches.length}</b>
                 </button>
                 {showReplace && <button disabled={replaceBusy} onClick={() => void applyReplacement(new Set(fileIds))} title={`Replace all in ${file.relativePath}`} type="button"><Replace size={12} /></button>}

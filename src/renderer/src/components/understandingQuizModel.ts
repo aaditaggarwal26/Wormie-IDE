@@ -12,6 +12,11 @@ export function moveQuestionWithShortcut(current: number, count: number, event: 
   return current
 }
 
+/** Matches the main-process gate error thrown once all 3 grading attempts are used. */
+export function isAttemptCapError(message: string): boolean {
+  return /attempts? for this understanding check/i.test(message)
+}
+
 export function resolveSourcePath(root: string, relativePath: string, platform: string): string {
   const separator = platform === 'win32' ? '\\' : '/'
   return `${root.replace(/[\\/]+$/g, '')}${separator}${relativePath.replace(/^[\\/]+/, '').replace(/[\\/]/g, separator)}`

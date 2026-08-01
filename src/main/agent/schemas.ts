@@ -1,9 +1,16 @@
 import { z } from 'zod'
+import { normalizeConceptTerm } from '../mastery/catalog'
+
+/** Answer formats a single-correct-option question can honestly claim. */
+export const LEARNING_QUESTION_TYPES = ['multiple_choice', 'true_false', 'predict_behavior', 'spot_the_bug'] as const
+export const DEFAULT_LEARNING_QUESTION_TYPE = 'multiple_choice'
+export const DEFAULT_LEARNING_DIFFICULTY = 'medium'
 
 export const learningDraftSchema = z.object({
-  requestScope: z.enum(['micro', 'small', 'medium', 'large']),
+  // Defaulted on purpose: weaker models omit the scope, and 'medium' is the three-question middle.
+  requestScope: z.enum(['micro', 'small', 'medium', 'large']).default('medium'),
   concepts: z.array(z.object({
-    id: z.string().min(1).max(100),
+    id: z.string().min(1).max(100).optional(),
     name: z.string().min(1).max(80),
     whyItMatters: z.string().min(1).max(600),
     mentalModel: z.string().min(1).max(900),
@@ -11,12 +18,14 @@ export const learningDraftSchema = z.object({
   })).min(2).max(5),
   lessonSummary: z.string().min(1).max(2400),
   quiz: z.array(z.object({
-    conceptId: z.string().min(1).max(100),
     prompt: z.string().min(1).max(600),
-    options: z.array(z.string().min(1).max(300)).min(3).max(5),
+    options: z.array(z.string().min(1).max(300)).min(2).max(5),
     correctOption: z.number().int().min(0).max(4),
-    difficulty: z.enum(['easy', 'medium', 'hard']),
-    explanation: z.string().min(1).max(600)
+    explanation: z.string().min(1).max(600),
+    // Optional/defaulted on purpose: weaker models still return the old four-field shape.
+    conceptId: z.string().min(1).max(100).optional(),
+    difficulty: z.enum(['easy', 'medium', 'hard']).default(DEFAULT_LEARNING_DIFFICULTY),
+    type: z.enum(LEARNING_QUESTION_TYPES).default(DEFAULT_LEARNING_QUESTION_TYPE)
   })).min(1).max(4)
 }).superRefine((value, context) => {
   const expectedQuestionCount = { micro: 1, small: 2, medium: 3, large: 4 }[value.requestScope]
@@ -27,10 +36,21 @@ export const learningDraftSchema = z.object({
       path: ['quiz']
     })
   }
-  const conceptIds = new Set(value.concepts.map((concept) => concept.id))
+  // A question may name its concept by catalog id or by the lesson concept's own wording.
+  const conceptKeys = new Set(value.concepts.flatMap((concept) => [
+    ...(concept.id ? [concept.id] : []),
+    normalizeConceptTerm(concept.name)
+  ]))
   value.quiz.forEach((question, index) => {
-    if (!conceptIds.has(question.conceptId)) {
+    if (question.conceptId && !conceptKeys.has(question.conceptId) && !conceptKeys.has(normalizeConceptTerm(question.conceptId))) {
       context.addIssue({ code: 'custom', message: 'The question concept must reference a lesson concept.', path: ['quiz', index, 'conceptId'] })
+    }
+    if (question.type === 'true_false' ? question.options.length !== 2 : question.options.length < 3) {
+      context.addIssue({
+        code: 'custom',
+        message: 'True/false questions need exactly two options; every other question needs at least three.',
+        path: ['quiz', index, 'options']
+      })
     }
     if (question.correctOption >= question.options.length) {
       context.addIssue({

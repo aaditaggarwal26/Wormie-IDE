@@ -2,14 +2,21 @@ import type {
   AgentActivityEvent,
   AgentActivityFile,
   AgentActivityPhase,
-  AgentActivityState
+  AgentActivityState,
+  AgentStreamDelta
 } from '@shared/contracts'
+
+export type AgentStreamView = {
+  operation: string
+  text: string
+}
 
 export type AgentActivityViewState = {
   runId: string
   phases: AgentActivityEvent[]
   technical: AgentActivityEvent[]
   files: Partial<Record<'proposal' | 'apply', AgentActivityFile[]>>
+  stream: AgentStreamView | null
 }
 
 const phaseOrder: AgentActivityPhase[] = ['context', 'learning', 'model', 'validation', 'quiz', 'proposal', 'approval', 'apply', 'complete']
@@ -18,6 +25,16 @@ const stateSet = new Set<AgentActivityState>(['pending', 'active', 'completed', 
 const kindSet = new Set<AgentActivityEvent['kind']>(['phase', 'protocol', 'files'])
 const protocolSet = new Set(['item/started', 'item/completed', 'item/agentMessage/delta', 'turn/completed'])
 const actionSet = new Set<AgentActivityFile['action']>(['create', 'update', 'applied'])
+const streamTextCap = 24_000
+
+const streamOperationLabels: Record<string, string> = {
+  learning: 'Drafting your lesson',
+  proposal: 'Drafting the code proposal',
+  'change-concepts': 'Mapping the concepts in this change',
+  'understanding-quiz': 'Writing your understanding check',
+  'semantic-grade': 'Grading your answer',
+  remediation: 'Preparing remediation'
+}
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return value !== null && typeof value === 'object' && !Array.isArray(value)
@@ -43,8 +60,22 @@ export function isRenderableAgentActivity(value: unknown): value is AgentActivit
   return true
 }
 
+export function isRenderableStreamDelta(value: unknown): value is AgentStreamDelta {
+  if (!isRecord(value)) return false
+  return (
+    typeof value.runId === 'string' && value.runId.length > 0 && value.runId.length <= 100 &&
+    typeof value.operation === 'string' && value.operation.length > 0 && value.operation.length <= 60 &&
+    typeof value.text === 'string' && value.text.length > 0 && value.text.length <= 16_000 &&
+    (value.reset === undefined || typeof value.reset === 'boolean')
+  )
+}
+
+export function streamOperationLabel(operation: string): string {
+  return streamOperationLabels[operation] ?? `Streaming ${operation.replace(/[-_]/g, ' ')}`
+}
+
 export function initialAgentActivityState(runId: string): AgentActivityViewState {
-  return { runId, phases: [], technical: [], files: {} }
+  return { runId, phases: [], technical: [], files: {}, stream: null }
 }
 
 export function reduceAgentActivity(state: AgentActivityViewState, event: AgentActivityEvent): AgentActivityViewState {
@@ -72,5 +103,12 @@ export function reduceAgentActivity(state: AgentActivityViewState, event: AgentA
       }),
     event
   ].sort((left, right) => phaseOrder.indexOf(left.phase) - phaseOrder.indexOf(right.phase))
-  return { ...state, phases }
+  const structuredResultLanded = event.state === 'completed' || event.state === 'failed' || event.state === 'stopped'
+  return { ...state, phases, stream: structuredResultLanded ? null : state.stream }
+}
+
+export function reduceStreamDelta(state: AgentActivityViewState, delta: AgentStreamDelta): AgentActivityViewState {
+  if (delta.runId !== state.runId) return state
+  const text = !delta.reset && state.stream?.operation === delta.operation ? state.stream.text + delta.text : delta.text
+  return { ...state, stream: { operation: delta.operation, text: text.length > streamTextCap ? text.slice(-streamTextCap) : text } }
 }

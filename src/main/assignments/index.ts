@@ -22,6 +22,7 @@ import { createAssignmentPackage, importAssignmentPackage } from './package'
 import { readAiActivity } from './activity'
 import { commitSubmittedProgress, prepareSubmittedProgress, readProgress, startProgress, updateTaskProgress } from './progress'
 import { getAssignmentManifestPath, readAssignment, readAssignmentRevision, saveAssignment } from './storage'
+import { bindStudentWorkspaceStore, isStudentWorkspaceRoot, markStudentWorkspaceRoot, workspaceKey } from './studentWorkspace'
 import { createAssignmentSubmission, readAssignmentSubmission } from './submission'
 
 const maxAssignmentIpcBytes = 256 * 1024
@@ -43,41 +44,10 @@ export function registerAssignmentHandlers(
   isTrustedSender: (event: IpcMainInvokeEvent) => boolean,
   cloudHooks: AssignmentCloudHooks
 ): void {
-  function workspaceKey(rootPath: string): string {
-    const resolved = path.resolve(rootPath)
-    return process.platform === 'win32' ? resolved.toLowerCase() : resolved
-  }
-
-  async function isStudentWorkspace(rootPath: string): Promise<boolean> {
-    const key = workspaceKey(rootPath)
-    if ((store.get('studentWorkspaces') ?? []).some((candidate) => workspaceKey(candidate) === key)) return true
-    const markerPath = path.join(rootPath, '.wormie', 'student.json')
-    const markerStats = await fs.lstat(markerPath).catch((error: NodeJS.ErrnoException) => {
-      if (error.code === 'ENOENT') return null
-      throw error
-    })
-    if (!markerStats) return false
-    if (!markerStats.isFile() || markerStats.isSymbolicLink() || markerStats.size > 4_096) throw new Error('The student workspace marker is invalid.')
-    let marker: unknown
-    try {
-      marker = JSON.parse(await fs.readFile(markerPath, 'utf8'))
-    } catch (error) {
-      if (error instanceof SyntaxError) throw new Error('The student workspace marker contains invalid JSON.')
-      throw error
-    }
-    if (!marker || typeof marker !== 'object' || (marker as { schemaVersion?: unknown }).schemaVersion !== 1 || typeof (marker as { packageId?: unknown }).packageId !== 'string') {
-      throw new Error('The student workspace marker is invalid.')
-    }
-    markStudentWorkspace(rootPath)
-    return true
-  }
-
-  function markStudentWorkspace(rootPath: string): void {
-    const roots = store.get('studentWorkspaces') ?? []
-    if (!roots.some((candidate) => workspaceKey(candidate) === workspaceKey(rootPath))) {
-      store.set('studentWorkspaces', [...roots.slice(-99), rootPath])
-    }
-  }
+  bindStudentWorkspaceStore({
+    get: (key) => store.get(key),
+    set: (key, value) => store.set(key, value)
+  })
 
   function requireWorkspaceRoot(expectedRoot?: string): string {
     const workspaceRoot = getWorkspaceRoot()
@@ -96,7 +66,7 @@ export function registerAssignmentHandlers(
     workspaceRoot: string,
     state: AssignmentWorkspaceState
   ): Promise<AssignmentWorkspaceState> {
-    const role = await isStudentWorkspace(workspaceRoot) ? 'student' : 'teacher'
+    const role = await isStudentWorkspaceRoot(workspaceRoot) ? 'student' : 'teacher'
     if (!state.manifest || !state.revision) return { ...state, workspaceRoot, role, progress: null }
     try {
       return { ...state, workspaceRoot, role, progress: await readProgress(progressStorageRoot, workspaceRoot, state.manifest, state.revision), progressError: undefined }
@@ -120,7 +90,7 @@ export function registerAssignmentHandlers(
       }
       return {
         workspaceRoot,
-        role: await isStudentWorkspace(workspaceRoot) ? 'student' : 'teacher',
+        role: await isStudentWorkspaceRoot(workspaceRoot) ? 'student' : 'teacher',
         manifest: null,
         manifestPath: getAssignmentManifestPath(workspaceRoot),
         revision,
@@ -150,7 +120,7 @@ export function registerAssignmentHandlers(
         throw new Error('The assignment revision is invalid.')
       }
       const workspaceRoot = requireWorkspaceRoot(request.workspaceRoot)
-      if (await isStudentWorkspace(workspaceRoot)) throw new Error('Student assignment copies cannot change teacher settings.')
+      if (await isStudentWorkspaceRoot(workspaceRoot)) throw new Error('Student assignment copies cannot change teacher settings.')
       const state = await saveAssignment(workspaceRoot, request.draft, request.expectedRevision, request.replaceInvalid)
       return withProgress(workspaceRoot, state)
     }
@@ -167,7 +137,7 @@ export function registerAssignmentHandlers(
   ipcMain.handle(IPC_CHANNELS.assignmentExport, async (event): Promise<AssignmentExportResult | null> => {
     assertTrustedSender(event)
     const workspaceRoot = requireWorkspaceRoot()
-    if (await isStudentWorkspace(workspaceRoot)) throw new Error('Student assignment copies cannot be exported as teacher packages.')
+    if (await isStudentWorkspaceRoot(workspaceRoot)) throw new Error('Student assignment copies cannot be exported as teacher packages.')
     const assignmentPackage = await createAssignmentPackage(workspaceRoot)
     const result = await dialog.showSaveDialog({
       title: 'Export Wormie assignment package',
@@ -197,7 +167,7 @@ export function registerAssignmentHandlers(
     })
     if (destinationResult.canceled || !destinationResult.filePaths[0]) return null
     const imported = await importAssignmentPackage(packageResult.filePaths[0], destinationResult.filePaths[0])
-    markStudentWorkspace(imported.rootPath)
+    markStudentWorkspaceRoot(imported.rootPath)
     return {
       workspace: await setWorkspace(imported.rootPath),
       assignmentTitle: imported.assignmentTitle,
@@ -236,7 +206,7 @@ export function registerAssignmentHandlers(
   ipcMain.handle(IPC_CHANNELS.assignmentSubmit, async (event, request: AssignmentSubmitRequest): Promise<AssignmentSubmissionExportResult | null> => {
     assertTrustedSender(event)
     const workspaceRoot = requireWorkspaceRoot(request?.workspaceRoot)
-    if (!await isStudentWorkspace(workspaceRoot)) throw new Error('Only an imported student assignment can be submitted.')
+    if (!await isStudentWorkspaceRoot(workspaceRoot)) throw new Error('Only an imported student assignment can be submitted.')
     const state = await readAssignment(workspaceRoot)
     if (!state.manifest || !state.revision) throw new Error('Open a project with a Wormie assignment first.')
     if (request.assignmentId !== state.manifest.id || request.assignmentRevision !== state.revision) throw new Error('The assignment changed. Reload it before submitting.')
@@ -301,7 +271,7 @@ export function registerAssignmentHandlers(
   ipcMain.handle(IPC_CHANNELS.assignmentOpenSubmission, async (event, expectedRoot: string): Promise<AssignmentSubmission | null> => {
     assertTrustedSender(event)
     const workspaceRoot = requireWorkspaceRoot(expectedRoot)
-    if (await isStudentWorkspace(workspaceRoot)) throw new Error('Open submissions from the teacher workspace.')
+    if (await isStudentWorkspaceRoot(workspaceRoot)) throw new Error('Open submissions from the teacher workspace.')
     const state = await readAssignment(workspaceRoot)
     if (!state.manifest || !state.revision) throw new Error('Open the matching teacher assignment first.')
     const result = await dialog.showOpenDialog({

@@ -47,11 +47,13 @@ Return isCorrect=false when the answer is ambiguous, contradicts the changed cod
 <minimum-change-context>${minimumContext.slice(0, 12_000)}</minimum-change-context>`
 }
 
-export function buildRemediationPrompt(quiz: UnderstandingQuiz, feedback: UnderstandingQuestionFeedback[], minimumContext: string): string {
+export function buildRemediationPrompt(quiz: UnderstandingQuiz, feedback: UnderstandingQuestionFeedback[], minimumContext: string, priorMisconceptions: string[] = []): string {
   return `Create a brief remediation lesson for only the concepts the user missed in this exact change.
 Explain the relevant control/data flow and one consequence without revealing answer text or repeating the questions. End with what to reason through before a fresh quiz.
+Directly correct any recurring misconceptions the user has shown before.
 
 <change-summary>${JSON.stringify({ summary: quiz.summary, flow: quiz.flowSummary, risks: quiz.risks })}</change-summary>
 <missed-feedback>${JSON.stringify(feedback.filter((item) => !item.correct).map(({ explanation, misconception }) => ({ explanation, misconception })))}</missed-feedback>
+<recurring-misconceptions>${JSON.stringify(priorMisconceptions)}</recurring-misconceptions>
 <minimum-change-context>${minimumContext.slice(0, 12_000)}</minimum-change-context>`
 }

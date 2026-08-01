@@ -1,6 +1,7 @@
 import { ipcMain, type IpcMainInvokeEvent } from 'electron'
 import { z } from 'zod'
 import { IPC_CHANNELS } from '../../shared/contracts'
+import { setMasteryProfileSource } from '../cloud/masterySync'
 import type { MasteryService } from './service'
 
 const conceptIdSchema = z.string().min(1).max(100).regex(/^[a-z0-9._-]+$/i)
@@ -48,6 +49,8 @@ export function createMasteryHandlers(service: MasteryService, isTrustedSender: 
 
 export function registerMasteryIpc(service: MasteryService, isTrustedSender: TrustPredicate): void {
   const handlers = createMasteryHandlers(service, isTrustedSender)
+  // Publishes the local evidence to the classroom sync driver; a student with no classroom never sends it.
+  setMasteryProfileSource(() => service.repository.read().profile)
   ipcMain.handle(IPC_CHANNELS.masteryOverview, handlers.overview)
   ipcMain.handle(IPC_CHANNELS.masteryDomains, handlers.domains)
   ipcMain.handle(IPC_CHANNELS.masteryConcept, handlers.concept)

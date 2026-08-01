@@ -1,6 +1,7 @@
 export const IPC_CHANNELS = {
   openWorkspace: 'workspace:open',
   closeWorkspace: 'workspace:close',
+  cloneRepository: 'workspace:clone-repository',
   restoreWorkspace: 'workspace:restore',
   refreshWorkspace: 'workspace:refresh',
   workspaceSetPurpose: 'workspace:set-purpose',
@@ -19,7 +20,13 @@ export const IPC_CHANNELS = {
   editorRecoverySave: 'editor-recovery:save',
   appBeforeClose: 'app:before-close',
   appCloseReady: 'app:close-ready',
+  workspaceRecents: 'workspace:recents',
+  workspaceOpenPath: 'workspace:open-path',
   gitStatus: 'git:status',
+  gitStage: 'git:stage',
+  gitUnstage: 'git:unstage',
+  gitDiscard: 'git:discard',
+  gitDiff: 'git:diff',
   gitTrustRepository: 'git:trust-repository',
   terminalStart: 'terminal:start',
   terminalWrite: 'terminal:write',
@@ -42,6 +49,7 @@ export const IPC_CHANNELS = {
   agentGenerateProposal: 'agent:generate-proposal',
   agentApplyProposal: 'agent:apply-proposal',
   agentActivity: 'agent:activity',
+  agentStreamDelta: 'agent:stream-delta',
   agentPrepareProposalQuiz: 'agent:prepare-proposal-quiz',
   agentRejectProposal: 'agent:reject-proposal',
   understandingGetSettings: 'understanding:get-settings',
@@ -91,6 +99,9 @@ export const IPC_CHANNELS = {
   cloudUpdatePassword: 'cloud:update-password',
   cloudSignInWithGoogle: 'cloud:sign-in-with-google',
   cloudSignOut: 'cloud:sign-out',
+  cloudResetPassword: 'cloud:reset-password',
+  cloudResendConfirmation: 'cloud:resend-confirmation',
+  cloudSetOffline: 'cloud:set-offline',
   cloudListClassrooms: 'cloud:list-classrooms',
   cloudCreateClassroom: 'cloud:create-classroom',
   cloudUpdateClassroom: 'cloud:update-classroom',
@@ -266,6 +277,12 @@ export type WorkspaceFileList = {
   truncated: boolean
 }
 
+export type RecentWorkspace = {
+  path: string
+  name: string
+  openedAt: string
+}
+
 export type GitFileChange = {
   path: string
   absolutePath: string
@@ -295,6 +312,24 @@ export type GitStatusSnapshot = {
   workspaceRoot: string
   repositories: GitRepositorySnapshot[]
   problems: GitRepositoryProblem[]
+}
+
+export type GitPathsRequest = {
+  repositoryRoot: string
+  paths: string[]
+}
+
+export type GitDiffRequest = {
+  repositoryRoot: string
+  path: string
+  staged?: boolean
+}
+
+export type GitFileDiff = {
+  path: string
+  before: string
+  after: string
+  binary: boolean
 }
 
 export type TerminalSessionRequest = {
@@ -613,13 +648,46 @@ export type UnderstandingHistoryEntry = {
   bypassReason?: string
 }
 
+export const CONCEPT_AREAS = [
+  { id: 'javascript', name: 'JavaScript' },
+  { id: 'typescript', name: 'TypeScript' },
+  { id: 'react', name: 'React' },
+  { id: 'node', name: 'Node' },
+  { id: 'electron', name: 'Electron' },
+  { id: 'express', name: 'Express' },
+  { id: 'nextjs', name: 'Next.js' },
+  { id: 'sql', name: 'SQL' },
+  { id: 'nosql', name: 'NoSQL' },
+  { id: 'authentication', name: 'Authentication' },
+  { id: 'algorithms', name: 'Algorithms' },
+  { id: 'data-structures', name: 'Data structures' },
+  { id: 'networking', name: 'Networking' },
+  { id: 'concurrency', name: 'Concurrency' },
+  { id: 'testing', name: 'Testing' },
+  { id: 'git', name: 'Git' },
+  { id: 'docker', name: 'Docker' },
+  { id: 'system-design', name: 'System design' },
+  { id: 'electron-apis', name: 'Electron APIs' },
+  { id: 'ipc', name: 'IPC' },
+  { id: 'filesystems', name: 'Filesystems' },
+  { id: 'security', name: 'Security' },
+  { id: 'memory-management', name: 'Memory management' }
+] as const
+
+export type ConceptAreaId = (typeof CONCEPT_AREAS)[number]['id']
+
 export type KnowledgeMastery = {
   conceptId: string
   name: string
+  /** Set by the area-based gate; absent on records written before areas existed. */
+  area?: string
   mastery: number
   attempts: number
   correct: number
   updatedAt: string
+  nextReviewAt?: string | null
+  reviewIntervalDays?: number
+  misconceptions?: string[]
   evidenceQuizIds: string[]
 }
 
@@ -1099,6 +1167,7 @@ export type CloudAuthState = {
   user: CloudUser | null
   emailConfirmationRequired?: boolean
   passwordResetRequired?: boolean
+  offline?: boolean
 }
 
 export type CloudAuthUpdate = {
@@ -1195,6 +1264,19 @@ export type ClassroomAssignmentProgressSnapshot = {
   entries: ClassroomAssignmentStudentProgress[]
 }
 
+/**
+ * A synced classroom check counts as passed at or above this score. Local evidence stores a score per
+ * question, not the gate's own passing mark, so the classroom write path applies this bar and the portal
+ * labels it rather than implying the student's gate said "passed".
+ */
+export const CLASSROOM_PASS_SCORE = 80
+
+/**
+ * Teacher-facing mastery, written by the student's device from its own learner model: `conceptId` is a
+ * catalog concept id and `mastery` is that model's projection — the same number the student sees. The
+ * understanding gate's separate per-area score is a local gating heuristic and never reaches this table.
+ * `attempts`/`correct` are answered questions, retries included, so `correct / attempts` is plain accuracy.
+ */
 export type ClassroomMasteryConcept = {
   studentId: string
   conceptId: string
@@ -1263,11 +1345,20 @@ export type AgentActivityEvent = {
   files?: AgentActivityFile[]
 }
 
+export type AgentStreamDelta = {
+  runId: string
+  operation: string
+  text: string
+  /** True when this delta starts a fresh stream (e.g. a retried attempt) that replaces prior text. */
+  reset?: boolean
+}
+
 export type DesktopApi = {
   platform: string
   setWorkspacePurpose: (purpose: WorkspacePurpose) => Promise<void>
   openWorkspace: (purpose?: WorkspacePurpose) => Promise<WorkspaceSnapshot | null>
   closeWorkspace: () => Promise<void>
+  cloneRepository: (remoteUrl: string) => Promise<WorkspaceSnapshot | null>
   restoreWorkspace: () => Promise<WorkspaceSnapshot | null>
   refreshWorkspace: () => Promise<WorkspaceSnapshot>
   readFile: (filePath: string) => Promise<OpenFile>
@@ -1285,8 +1376,14 @@ export type DesktopApi = {
   saveEditorRecovery: (state: EditorRecoveryState) => Promise<void>
   onBeforeAppClose: (callback: () => void) => () => void
   finishAppClose: (proceed: boolean) => void
+  getRecentWorkspaces: () => Promise<RecentWorkspace[]>
+  openWorkspacePath: (workspacePath: string) => Promise<WorkspaceSnapshot | null>
   getGitStatus: () => Promise<GitStatusSnapshot>
   trustGitRepository: (repositoryRoot: string) => Promise<void>
+  stageGitFiles: (request: GitPathsRequest) => Promise<GitStatusSnapshot>
+  unstageGitFiles: (request: GitPathsRequest) => Promise<GitStatusSnapshot>
+  discardGitFiles: (request: GitPathsRequest) => Promise<GitStatusSnapshot>
+  getGitDiff: (request: GitDiffRequest) => Promise<GitFileDiff>
   startTerminal: (request: TerminalSessionRequest) => Promise<TerminalSessionInfo>
   writeTerminal: (sessionId: string, data: string) => void
   resizeTerminal: (sessionId: string, columns: number, rows: number) => void
@@ -1337,7 +1434,8 @@ export type DesktopApi = {
   analyzeStagedChange: (repositoryRoot: string, forceNew?: boolean) => Promise<StagedChangeAnalysis>
   commitStagedChange: (request: CommitStagedRequest) => Promise<CommitStagedResult>
   onAgentActivity: (callback: (event: AgentActivityEvent) => void) => () => void
-  cancelAgent: () => void
+  onAgentStreamDelta: (listener: (delta: AgentStreamDelta) => void) => () => void
+  cancelAgent: (runId?: string) => void
   getAssignment: (workspaceRoot: string) => Promise<AssignmentWorkspaceState>
   saveAssignment: (request: AssignmentSaveRequest) => Promise<AssignmentWorkspaceState>
   revealAssignment: () => Promise<void>
@@ -1358,6 +1456,9 @@ export type DesktopApi = {
   updatePassword: (password: string) => Promise<CloudAuthState>
   signInWithGoogle: () => Promise<void>
   signOut: () => Promise<void>
+  resetPassword: (email: string) => Promise<void>
+  resendConfirmation: (email: string) => Promise<void>
+  setCloudOffline: (enabled: boolean) => Promise<CloudAuthState>
   listClassrooms: () => Promise<Classroom[]>
   createClassroom: (request: ClassroomCreateRequest) => Promise<Classroom[]>
   updateClassroom: (request: ClassroomUpdateRequest) => Promise<Classroom[]>

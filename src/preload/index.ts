@@ -2,6 +2,7 @@ import { contextBridge, ipcRenderer, webUtils, type IpcRendererEvent } from 'ele
 import {
   IPC_CHANNELS,
   type AgentActivityEvent,
+  type AgentStreamDelta,
   type CloudAuthUpdate,
   type DesktopApi,
   type TerminalData,
@@ -14,6 +15,7 @@ const desktopApi: DesktopApi = {
   setWorkspacePurpose: (purpose) => ipcRenderer.invoke(IPC_CHANNELS.workspaceSetPurpose, purpose),
   openWorkspace: (purpose) => ipcRenderer.invoke(IPC_CHANNELS.openWorkspace, purpose),
   closeWorkspace: () => ipcRenderer.invoke(IPC_CHANNELS.closeWorkspace),
+  cloneRepository: (remoteUrl) => ipcRenderer.invoke(IPC_CHANNELS.cloneRepository, remoteUrl),
   restoreWorkspace: () => ipcRenderer.invoke(IPC_CHANNELS.restoreWorkspace),
   refreshWorkspace: () => ipcRenderer.invoke(IPC_CHANNELS.refreshWorkspace),
   readFile: (filePath) => ipcRenderer.invoke(IPC_CHANNELS.readFile, filePath),
@@ -39,8 +41,14 @@ const desktopApi: DesktopApi = {
     return () => ipcRenderer.removeListener(IPC_CHANNELS.appBeforeClose, listener)
   },
   finishAppClose: (proceed) => ipcRenderer.send(IPC_CHANNELS.appCloseReady, proceed),
+  getRecentWorkspaces: () => ipcRenderer.invoke(IPC_CHANNELS.workspaceRecents),
+  openWorkspacePath: (workspacePath) => ipcRenderer.invoke(IPC_CHANNELS.workspaceOpenPath, workspacePath),
   getGitStatus: () => ipcRenderer.invoke(IPC_CHANNELS.gitStatus),
   trustGitRepository: (repositoryRoot) => ipcRenderer.invoke(IPC_CHANNELS.gitTrustRepository, repositoryRoot),
+  stageGitFiles: (request) => ipcRenderer.invoke(IPC_CHANNELS.gitStage, request),
+  unstageGitFiles: (request) => ipcRenderer.invoke(IPC_CHANNELS.gitUnstage, request),
+  discardGitFiles: (request) => ipcRenderer.invoke(IPC_CHANNELS.gitDiscard, request),
+  getGitDiff: (request) => ipcRenderer.invoke(IPC_CHANNELS.gitDiff, request),
   startTerminal: (request) => ipcRenderer.invoke(IPC_CHANNELS.terminalStart, request),
   writeTerminal: (sessionId, data) => ipcRenderer.send(IPC_CHANNELS.terminalWrite, { sessionId, data }),
   resizeTerminal: (sessionId, columns, rows) => ipcRenderer.send(IPC_CHANNELS.terminalResize, { sessionId, columns, rows }),
@@ -103,7 +111,12 @@ const desktopApi: DesktopApi = {
     ipcRenderer.on(IPC_CHANNELS.agentActivity, listener)
     return () => ipcRenderer.removeListener(IPC_CHANNELS.agentActivity, listener)
   },
-  cancelAgent: () => ipcRenderer.send(IPC_CHANNELS.agentCancel),
+  onAgentStreamDelta: (callback) => {
+    const listener = (_event: IpcRendererEvent, delta: AgentStreamDelta) => callback(delta)
+    ipcRenderer.on(IPC_CHANNELS.agentStreamDelta, listener)
+    return () => ipcRenderer.removeListener(IPC_CHANNELS.agentStreamDelta, listener)
+  },
+  cancelAgent: (runId) => ipcRenderer.send(IPC_CHANNELS.agentCancel, runId),
   getAssignment: (workspaceRoot) => ipcRenderer.invoke(IPC_CHANNELS.assignmentGet, workspaceRoot),
   saveAssignment: (request) => ipcRenderer.invoke(IPC_CHANNELS.assignmentSave, request),
   revealAssignment: () => ipcRenderer.invoke(IPC_CHANNELS.assignmentReveal),
@@ -135,6 +148,9 @@ const desktopApi: DesktopApi = {
   updatePassword: (password) => ipcRenderer.invoke(IPC_CHANNELS.cloudUpdatePassword, password),
   signInWithGoogle: () => ipcRenderer.invoke(IPC_CHANNELS.cloudSignInWithGoogle),
   signOut: () => ipcRenderer.invoke(IPC_CHANNELS.cloudSignOut),
+  resetPassword: (email) => ipcRenderer.invoke(IPC_CHANNELS.cloudResetPassword, email),
+  resendConfirmation: (email) => ipcRenderer.invoke(IPC_CHANNELS.cloudResendConfirmation, email),
+  setCloudOffline: (enabled) => ipcRenderer.invoke(IPC_CHANNELS.cloudSetOffline, enabled),
   listClassrooms: () => ipcRenderer.invoke(IPC_CHANNELS.cloudListClassrooms),
   createClassroom: (request) => ipcRenderer.invoke(IPC_CHANNELS.cloudCreateClassroom, request),
   updateClassroom: (request) => ipcRenderer.invoke(IPC_CHANNELS.cloudUpdateClassroom, request),

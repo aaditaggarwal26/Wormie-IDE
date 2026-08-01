@@ -1,11 +1,13 @@
 import { promises as fs, unwatchFile, watchFile, type Stats } from 'node:fs'
 import path from 'node:path'
-import { clipboard, dialog, ipcMain, type IpcMainInvokeEvent } from 'electron'
+import { BrowserWindow, clipboard, dialog, ipcMain, type IpcMainInvokeEvent } from 'electron'
 import type Store from 'electron-store'
+import { simpleGit } from 'simple-git'
 import {
   IPC_CHANNELS,
   type FileTreeNode,
   type OpenFile,
+  type RecentWorkspace,
   type SearchOptions,
   type WorkspaceReplacementRequest,
   type WorkspaceReplacementResponse,
@@ -18,11 +20,15 @@ import {
   type WorkspaceSnapshot,
   type WorkspacePurpose
 } from '../shared/contracts'
+// Function-only import; the module cycle with agent/context.ts is safe (no top-level cross-calls).
+import { bumpWorkspaceContextRevision } from './agent/context'
 import { isPathInside, validateEntryName } from './pathSafety'
-import type { AppPreferences } from './preferences'
+import { pushRecentWorkspace, type AppPreferences } from './preferences'
 import { collectWorkspaceFiles } from './workspaceFiles'
 import { assertExpectedFingerprint, fingerprintContent } from './fileVersion'
 import { validateWatchFilePaths } from './fileWatchPolicy'
+import { parseCloneRemote } from './workspaceClone'
+import { statsReferToSameFile } from './workspaceEdit'
 import { applyReplacementEdits, searchWorkspaceFiles, validateReplacementEdits, validateSearchOptions, writeReplacementFile } from './workspaceSearchService'
 import { ensureWorkspaceRequestCurrent } from './workspaceTransition'
 
@@ -88,25 +94,26 @@ async function readTree(directoryPath: string, count: { value: number }): Promis
       return left.name.localeCompare(right.name)
     })
 
-  const nodes: FileTreeNode[] = []
-  for (const entry of visibleEntries) {
-    if (count.value >= maxTreeEntries) break
-    count.value += 1
+  const nodes = await Promise.all(
+    visibleEntries.map(async (entry): Promise<FileTreeNode | null> => {
+      if (count.value >= maxTreeEntries) return null
+      count.value += 1
 
-    const entryPath = path.join(directoryPath, entry.name)
-    if (entry.isDirectory()) {
-      nodes.push({
-        name: entry.name,
-        path: entryPath,
-        type: 'directory',
-        children: await readTree(entryPath, count)
-      })
-    } else if (entry.isFile()) {
-      nodes.push({ name: entry.name, path: entryPath, type: 'file' })
-    }
-  }
+      const entryPath = path.join(directoryPath, entry.name)
+      if (entry.isDirectory()) {
+        return {
+          name: entry.name,
+          path: entryPath,
+          type: 'directory',
+          children: await readTree(entryPath, count)
+        }
+      }
+      if (entry.isFile()) return { name: entry.name, path: entryPath, type: 'file' }
+      return null
+    })
+  )
 
-  return nodes
+  return nodes.filter((node): node is FileTreeNode => node !== null)
 }
 
 export async function createWorkspaceSnapshot(rootPath: string): Promise<WorkspaceSnapshot> {
@@ -137,6 +144,10 @@ export function registerWorkspaceHandlers(
 
   function assertTrusted(event: IpcMainInvokeEvent): void {
     if (!isTrustedSender(event)) throw new Error('Workspace access was denied for this window.')
+  }
+
+  function senderWindow(event: IpcMainInvokeEvent): BrowserWindow | undefined {
+    return BrowserWindow.fromWebContents(event.sender) ?? undefined
   }
 
   function invalidateFileIndex(): void {
@@ -176,7 +187,16 @@ export function registerWorkspaceHandlers(
       clearFileWatchers()
       invalidateFileIndex()
       void getFileIndex(resolvedRoot).catch(() => invalidateFileIndex())
+      bumpWorkspaceContextRevision()
       store.set('recentWorkspace', resolvedRoot)
+      store.set(
+        'recentWorkspaces',
+        pushRecentWorkspace(store.get('recentWorkspaces'), {
+          path: resolvedRoot,
+          name: path.basename(resolvedRoot),
+          openedAt: new Date().toISOString()
+        })
+      )
       return snapshot
     })
     workspaceTransition = operation.then(() => undefined, () => undefined)
@@ -228,7 +248,11 @@ export function registerWorkspaceHandlers(
     if (expectedPurpose !== undefined && expectedPurpose !== 'sandbox' && expectedPurpose !== 'assignment') {
       throw new Error('Invalid workspace purpose.')
     }
-    const result = await dialog.showOpenDialog({ properties: ['openDirectory'] })
+    const openOptions = { properties: ['openDirectory'] as Array<'openDirectory'> }
+    const parentWindow = senderWindow(event)
+    const result = parentWindow
+      ? await dialog.showOpenDialog(parentWindow, openOptions)
+      : await dialog.showOpenDialog(openOptions)
     if (result.canceled || result.filePaths.length === 0) return null
     return setWorkspace(
       result.filePaths[0],
@@ -241,15 +265,78 @@ export function registerWorkspaceHandlers(
     await closeWorkspace()
   })
 
-  ipcMain.handle(IPC_CHANNELS.restoreWorkspace, async (event) => {
+  ipcMain.handle(IPC_CHANNELS.cloneRepository, async (event, rawRemoteUrl: unknown) => {
     assertTrusted(event)
-    const recentWorkspace = store.get('recentWorkspace')
-    if (!recentWorkspace) return null
+    const remote = parseCloneRemote(rawRemoteUrl)
+    const openOptions = {
+      title: 'Choose where to clone the repository',
+      properties: ['openDirectory', 'createDirectory'] as Array<'openDirectory' | 'createDirectory'>
+    }
+    const parentWindow = senderWindow(event)
+    const result = parentWindow
+      ? await dialog.showOpenDialog(parentWindow, openOptions)
+      : await dialog.showOpenDialog(openOptions)
+    if (result.canceled || !result.filePaths[0]) return null
+
+    const parentPath = await fs.realpath(result.filePaths[0])
+    const destinationPath = path.join(parentPath, remote.folderName)
+    try {
+      await fs.access(destinationPath)
+      throw new Error(`A folder named "${remote.folderName}" already exists in that location.`)
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error
+    }
 
     try {
-      return await setWorkspace(recentWorkspace)
+      await simpleGit({ baseDir: parentPath, maxConcurrentProcesses: 1 }).clone(remote.remoteUrl, destinationPath)
+    } catch (error) {
+      await fs.rm(destinationPath, { recursive: true, force: true }).catch(() => undefined)
+      const message = error instanceof Error ? error.message : 'Git could not clone that repository.'
+      throw new Error(`Could not clone repository: ${message}`)
+    }
+    return setWorkspace(destinationPath)
+  })
+
+  ipcMain.handle(IPC_CHANNELS.restoreWorkspace, async (event) => {
+    assertTrusted(event)
+    const recents = store.get('recentWorkspaces') ?? []
+    const recentPath = recents[0]?.path ?? store.get('recentWorkspace')
+    if (!recentPath) return null
+
+    try {
+      return await setWorkspace(recentPath)
     } catch {
       store.delete('recentWorkspace')
+      store.set('recentWorkspaces', recents.filter((candidate) => candidate.path !== recentPath))
+      return null
+    }
+  })
+
+  ipcMain.handle(IPC_CHANNELS.workspaceRecents, async (event): Promise<RecentWorkspace[]> => {
+    assertTrusted(event)
+    const recents = store.get('recentWorkspaces') ?? []
+    const existing: RecentWorkspace[] = []
+    for (const recent of recents) {
+      try {
+        if ((await fs.stat(recent.path)).isDirectory()) existing.push(recent)
+      } catch {
+        continue
+      }
+    }
+    return existing
+  })
+
+  ipcMain.handle(IPC_CHANNELS.workspaceOpenPath, async (event, workspacePath: unknown) => {
+    assertTrusted(event)
+    if (typeof workspacePath !== 'string' || !workspacePath.trim() || workspacePath.length > 2_000) {
+      throw new Error('Choose a valid workspace folder.')
+    }
+    try {
+      return await setWorkspace(workspacePath)
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error
+      const recents = store.get('recentWorkspaces') ?? []
+      store.set('recentWorkspaces', recents.filter((candidate) => candidate.path !== workspacePath))
       return null
     }
   })
@@ -277,6 +364,7 @@ export function registerWorkspaceHandlers(
     const currentContent = await fs.readFile(resolvedPath, 'utf8')
     assertExpectedFingerprint(expectedFingerprint, fingerprintContent(currentContent))
     await fs.writeFile(resolvedPath, content, 'utf8')
+    bumpWorkspaceContextRevision()
     return { path: resolvedPath, fingerprint: fingerprintContent(content) }
   })
 
@@ -300,6 +388,7 @@ export function registerWorkspaceHandlers(
       if (type === 'directory') await fs.mkdir(entryPath)
       else await fs.writeFile(entryPath, '', { encoding: 'utf8', flag: 'wx' })
       invalidateFileIndex()
+      bumpWorkspaceContextRevision()
 
       return { workspace: await createWorkspaceSnapshot(workspaceRoot), path: entryPath }
     }
@@ -318,15 +407,20 @@ export function registerWorkspaceHandlers(
       if (!isPathInside(workspaceRoot, nextPath)) throw new Error('The requested path is outside the workspace.')
       if (isProtectedMetadataPath(workspaceRoot, nextPath)) throw new Error('Workspace metadata is managed by Wormie.')
       if (nextPath !== resolvedPath) {
+        const currentStats = await fs.stat(resolvedPath)
         try {
-          await fs.access(nextPath)
-          throw new Error('A file or folder with that name already exists.')
+          const existingStats = await fs.stat(nextPath)
+          // A case-only rename on a case-insensitive filesystem resolves to the same inode.
+          if (!statsReferToSameFile(existingStats, currentStats)) {
+            throw new Error('A file or folder with that name already exists.')
+          }
         } catch (error) {
           if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error
         }
       }
       await fs.rename(resolvedPath, nextPath)
       invalidateFileIndex()
+      bumpWorkspaceContextRevision()
 
       return {
         workspace: await createWorkspaceSnapshot(workspaceRoot),
@@ -345,8 +439,8 @@ export function registerWorkspaceHandlers(
       if (resolvedPath === workspaceRoot) throw new Error('The workspace root cannot be deleted.')
       if (isProtectedMetadataPath(workspaceRoot, resolvedPath)) throw new Error('Workspace metadata is managed by Wormie.')
 
-      const confirmation = await dialog.showMessageBox({
-        type: 'warning',
+      const confirmationOptions = {
+        type: 'warning' as const,
         title: 'Delete from workspace',
         message: `Delete "${path.basename(resolvedPath)}"?`,
         detail: 'This action cannot be undone.',
@@ -354,13 +448,18 @@ export function registerWorkspaceHandlers(
         defaultId: 1,
         cancelId: 1,
         noLink: true
-      })
+      }
+      const parentWindow = senderWindow(event)
+      const confirmation = parentWindow
+        ? await dialog.showMessageBox(parentWindow, confirmationOptions)
+        : await dialog.showMessageBox(confirmationOptions)
       if (confirmation.response !== 0) return null
 
       const stats = await fs.stat(resolvedPath)
       if (stats.isDirectory()) await fs.rm(resolvedPath, { recursive: true })
       else await fs.unlink(resolvedPath)
       invalidateFileIndex()
+      bumpWorkspaceContextRevision()
 
       return { workspace: await createWorkspaceSnapshot(workspaceRoot), path: resolvedPath }
     }
@@ -407,6 +506,7 @@ export function registerWorkspaceHandlers(
       }
     }
     invalidateFileIndex()
+    bumpWorkspaceContextRevision()
     return { workspaceRoot, outcomes }
   })
 

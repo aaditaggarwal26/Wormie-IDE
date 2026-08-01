@@ -1,0 +1,22 @@
+@keyframes app-fade-in { from { opacity: 0; } }
+@keyframes app-rise-in { from { opacity: 0; transform: translateY(6px) scale(.99); } }
+
+.invite-backdrop { position: fixed; z-index: 120; inset: 0; display: flex; align-items: center; justify-content: center; background: #02030480; backdrop-filter: blur(3px); animation: app-fade-in .14s ease; }
+.invite-dialog { display: flex; flex-direction: column; gap: 10px; width: min(460px, calc(100vw - 40px)); padding: 20px; border: 1px solid #394448; border-radius: var(--r-xl); background: var(--surface-raised); box-shadow: var(--shadow-overlay); animation: app-rise-in .16s cubic-bezier(.2, .9, .3, 1); }
+.invite-dialog h2 { margin: 0; color: var(--text-bright); font: 400 19px/1.2 var(--font-display); }
+.invite-dialog p { margin: 0; color: var(--muted); font-size: 12px; line-height: 1.55; }
+.invite-dialog code { overflow-wrap: anywhere; padding: 8px 10px; border: 1px solid var(--line); border-radius: var(--r-md); color: var(--text); background: var(--inset); font: 11px var(--font-mono); }
+.invite-caution { color: var(--warm-dim); }
+.invite-actions { display: flex; gap: 8px; justify-content: flex-end; margin-top: 6px; }
+.invite-actions button { height: 30px; padding: 0 14px; border: 1px solid var(--line-bright); border-radius: var(--r-md); color: var(--text); background: var(--surface); font-size: 12px; cursor: pointer; transition: background .13s, border-color .13s; }
+.invite-actions button:hover { border-color: #47555b; background: var(--hover); }
+.invite-actions .invite-confirm { border-color: var(--accent-border); color: var(--accent-text); background: var(--accent-surface); }
+.invite-actions .invite-confirm:hover { background: var(--accent-surface-hover); }
+.invite-actions .invite-confirm:disabled { opacity: .55; cursor: default; }
+
+.status-offline { display: flex; gap: 5px; align-items: center; padding: 1px 7px; border: 1px solid #4a3d2c; border-radius: 999px; color: var(--warm); background: #1c1712; }
+.status-dirty { color: var(--warm-dim); }
+.status-language { text-transform: capitalize; }
+
+.offline-signin { margin-top: 14px; height: 30px; padding: 0 16px; border: 1px solid var(--accent-border); border-radius: var(--r-md); color: var(--accent-text); background: var(--accent-surface); font-size: 12px; cursor: pointer; transition: background .13s; }
+.offline-signin:hover { background: var(--accent-surface-hover); }

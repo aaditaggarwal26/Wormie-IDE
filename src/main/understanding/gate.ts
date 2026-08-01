@@ -2,8 +2,10 @@ import type {
   ChangeInput,
   ChangeSignificanceResult,
   ChangeSource,
+  ConceptAreaId,
   KnowledgeMastery,
   PrivateQuizQuestion,
+  QuizConcept,
   UnderstandingAnswer,
   UnderstandingGateStatus,
   UnderstandingQuestionFeedback,
@@ -12,14 +14,16 @@ import type {
   UnderstandingSubmission
 } from '../../shared/contracts'
 import { gradeDeterministicAnswers } from './grading'
+import { decayedMastery, nextReviewIntervalDays, reviewDateFrom } from './review'
 import type { UnderstandingRepository, UnderstandingState } from './store'
+import { conceptAreaName, isConceptAreaId, normalizeConceptToArea } from './taxonomy'
 import type { AssessmentEvidenceInput } from '../mastery/service'
 
 type SemanticGrader = (
   question: PrivateQuizQuestion,
   answer: UnderstandingAnswer
 ) => Promise<{ correct: boolean; explanation: string; misconception?: string }>
-type RemediationGenerator = (quiz: UnderstandingQuiz, feedback: UnderstandingQuestionFeedback[]) => Promise<string>
+type RemediationGenerator = (quiz: UnderstandingQuiz, feedback: UnderstandingQuestionFeedback[], priorMisconceptions: string[]) => Promise<string>
 type MasteryRecorder = { recordAssessment: (input: AssessmentEvidenceInput) => unknown }
 
 export type ClassroomUnderstandingScope = {
@@ -34,6 +38,12 @@ export type UnderstandingCompletion = {
   result: UnderstandingResult
   mastery: KnowledgeMastery[]
   completedAt: string
+}
+
+const maxAttemptsPerGate = 3
+
+function conceptArea(concept: QuizConcept): ConceptAreaId {
+  return isConceptAreaId(concept.id) ? concept.id : normalizeConceptToArea(concept.id, concept.name)
 }
 
 function classroomScopeKey(scope: ClassroomUnderstandingScope): string {
@@ -81,8 +91,12 @@ export class UnderstandingGateService {
     const classroomScope = this.getClassroomScope?.() ?? null
     const scopeKey = classroomScope ? classroomScopeKey(classroomScope) : null
     const history = scopeKey ? state.classroomHistory[scopeKey] ?? [] : state.history
-    const mastery = scopeKey ? state.classroomMastery[scopeKey] ?? {} : state.mastery
-    return { history, mastery: Object.values(mastery).sort((left, right) => left.name.localeCompare(right.name)) }
+    const stored = scopeKey ? state.classroomMastery[scopeKey] ?? {} : state.mastery
+    const now = Date.now()
+    const mastery = Object.values(stored)
+      .map((record) => ({ ...record, mastery: decayedMastery(record.mastery, record.nextReviewAt ?? null, now) }))
+      .sort((left, right) => left.name.localeCompare(right.name))
+    return { history, mastery }
   }
 
   createGate(change: ChangeInput, quiz: UnderstandingQuiz, privateQuestions: PrivateQuizQuestion[]): UnderstandingGateStatus {
@@ -136,15 +150,19 @@ export class UnderstandingGateService {
   async submit(submission: UnderstandingSubmission) {
     const state = this.repository.read()
     const classroomScope = this.getClassroomScope?.() ?? null
+    const scopeKey = classroomScope ? classroomScopeKey(classroomScope) : null
     const gate = state.gates[submission.quizId]
     if (!gate) throw new Error('Understanding quiz not found.')
     if (gate.state === 'passed' || gate.state === 'bypassed') return gate.lastResult ?? {
       quizId: gate.quiz.id, score: 100, passed: true, attempt: gate.attempt, feedback: [], weakConceptIds: []
     }
+    if (gate.attempt >= maxAttemptsPerGate) throw new Error('All attempts for this understanding check are used. Generate a fresh check to continue.')
     const answers = this.saveAnswers(submission.quizId, submission.answers).draftAnswers
     const deterministic = gradeDeterministicAnswers(gate.privateQuestions, answers)
     const feedback = [...deterministic.feedback]
     let earnedWeight = deterministic.earnedWeight
+    // Sequential on purpose: the model queue serializes grades anyway, and a failure here
+    // must not leave later grade calls queued for a submit that has already rejected.
     for (const questionId of deterministic.pendingQuestionIds) {
       const question = gate.privateQuestions.find((candidate) => candidate.id === questionId)!
       const answer = answers[questionId]
@@ -162,25 +180,47 @@ export class UnderstandingGateService {
     const attempt = gate.attempt + 1
     const weakConceptIds = [...new Set(feedback.filter((item) => !item.correct).map((item) => gate.privateQuestions.find((question) => question.id === item.questionId)?.conceptId).filter((id): id is string => Boolean(id)))]
     const shouldRemediate = !passed && (!state.settings.allowRetryBeforeRemediation || attempt >= 2)
-    const weakNames = gate.quiz.concepts.filter((concept) => weakConceptIds.includes(concept.id)).map((concept) => concept.name)
-    const fallbackRemediation = `Review ${weakNames.join(', ') || 'the change flow'} before trying fresh questions.`
+    const weakConcepts = gate.quiz.concepts.filter((concept) => weakConceptIds.includes(concept.id))
+    const weakAreas = new Set<string>(weakConcepts.map(conceptArea))
+    const scopedMastery = scopeKey ? state.classroomMastery[scopeKey] ?? {} : state.mastery
+    const priorMisconceptions = [...new Set(Object.values(scopedMastery)
+      .filter((record) => weakAreas.has(record.area ?? record.conceptId))
+      .flatMap((record) => record.misconceptions ?? []))].slice(0, 10)
+    const fallbackRemediation = `Review ${weakConcepts.map((concept) => concept.name).join(', ') || 'the change flow'} before trying fresh questions.`
     const remediation = shouldRemediate && this.remediationGenerator
-      ? await this.remediationGenerator(gate.quiz, feedback).catch(() => fallbackRemediation)
+      ? await this.remediationGenerator(gate.quiz, feedback, priorMisconceptions).catch(() => fallbackRemediation)
       : shouldRemediate ? fallbackRemediation : undefined
+    const publicFeedback: UnderstandingQuestionFeedback[] = passed ? feedback : feedback.map((item) => item.correct
+      ? { questionId: item.questionId, correct: true, explanation: item.explanation }
+      : { questionId: item.questionId, correct: false, explanation: 'Incorrect. Full explanations unlock after you pass this check.' })
     const result = {
       quizId: gate.quiz.id,
       score,
       passed,
       attempt,
-      feedback,
+      feedback: publicFeedback,
       weakConceptIds,
       remediation
     }
+    // A regenerated check on a change you already attempted is not attempt 1. Gates are keyed by quiz id, so
+    // without this every "Generate a fresh check" mints a brand-new independence group and re-enters mastery as
+    // first-exposure evidence — three failures then ten regenerations used to read the same as ten clean passes.
+    // Scoped to changeId + source, not fingerprint: editing one character of the diff must not reset the count.
+    // ponytail: gate storage keeps the 50 most recent gates, so this undercounts past ~50 regenerations of one
+    // change — by which point the retry penalty has already floored those attempts at zero and the farmer has
+    // deposited 50 worthless evidence items, so the reset buys nothing. Move to a per-change counter if that changes.
+    // Only ABANDONED gates count. A gate the student eventually passed already recorded its own struggle at the
+    // attempt it took, so re-counting it here would charge honest work twice — and on the git path, where many
+    // commits can share a changeId, it made a student's mastery fall as they wrote more correct first-try code.
+    const priorAttempts = Object.values(state.gates)
+      .filter((other) => other.quiz.id !== gate.quiz.id && other.quiz.changeId === gate.quiz.changeId && other.quiz.source === gate.quiz.source)
+      .filter((other) => other.state !== 'passed' && other.state !== 'bypassed')
+      .reduce((sum, other) => sum + other.attempt, 0)
     this.mastery?.recordAssessment({
       source: 'change_understanding',
       assessmentId: gate.quiz.id,
       sessionId: gate.quiz.changeId,
-      attempt,
+      attempt: priorAttempts + attempt,
       answers: gate.privateQuestions.map((question) => {
         const item = feedback.find((candidate) => candidate.questionId === question.id)
         return {
@@ -195,19 +235,50 @@ export class UnderstandingGateService {
       })
     })
     const now = new Date().toISOString()
-    const scopeKey = classroomScope ? classroomScopeKey(classroomScope) : null
     const updatedState = this.repository.update((value) => {
       const mastery = { ...(scopeKey ? value.classroomMastery[scopeKey] ?? {} : value.mastery) }
+      const outcomes = new Map<string, { allCorrect: boolean; misconceptions: string[] }>()
       for (const question of gate.privateQuestions) {
         const concept = gate.quiz.concepts.find((candidate) => candidate.id === question.conceptId)
         if (!concept) continue
-        const existing = mastery[concept.id] ?? { conceptId: concept.id, name: concept.name, mastery: 50, attempts: 0, correct: 0, updatedAt: now, evidenceQuizIds: [] }
-        const correct = feedback.some((item) => item.questionId === question.id && item.correct)
+        const area = conceptArea(concept)
+        // Sandbox mastery is keyed by canonical concept area. Classroom mastery stays keyed by the quiz
+        // concept id so a teacher reads back the concepts they assigned.
+        const key = scopeKey ? concept.id : area
+        const existing = mastery[key] ?? {
+          conceptId: key,
+          name: scopeKey ? concept.name : conceptAreaName(area),
+          area,
+          mastery: 50,
+          attempts: 0,
+          correct: 0,
+          updatedAt: now,
+          nextReviewAt: null,
+          reviewIntervalDays: 0,
+          misconceptions: [],
+          evidenceQuizIds: []
+        }
+        const item = feedback.find((entry) => entry.questionId === question.id)
+        const correct = Boolean(item?.correct)
         const attempts = existing.attempts + 1
         const correctCount = existing.correct + (correct ? 1 : 0)
         const evidenceWeight = question.difficulty === 'hard' ? 0.16 : question.difficulty === 'medium' ? 0.12 : 0.08
         const nextMastery = Math.round(existing.mastery + ((correct ? 100 : 0) - existing.mastery) * evidenceWeight)
-        mastery[concept.id] = { ...existing, attempts, correct: correctCount, mastery: nextMastery, updatedAt: now, evidenceQuizIds: [...new Set([...(existing.evidenceQuizIds ?? []), gate.quiz.id])].slice(-20) }
+        mastery[key] = { ...existing, attempts, correct: correctCount, mastery: nextMastery, updatedAt: now, evidenceQuizIds: [...new Set([...(existing.evidenceQuizIds ?? []), gate.quiz.id])].slice(-20) }
+        const outcome = outcomes.get(key) ?? { allCorrect: true, misconceptions: [] }
+        outcome.allCorrect = outcome.allCorrect && correct
+        if (item?.misconception) outcome.misconceptions.unshift(item.misconception)
+        outcomes.set(key, outcome)
+      }
+      for (const [key, outcome] of outcomes) {
+        const record = mastery[key]
+        const reviewIntervalDays = nextReviewIntervalDays(record.reviewIntervalDays ?? 0, outcome.allCorrect)
+        mastery[key] = {
+          ...record,
+          reviewIntervalDays,
+          nextReviewAt: reviewDateFrom(now, reviewIntervalDays),
+          misconceptions: [...new Set([...outcome.misconceptions, ...(record.misconceptions ?? [])])].slice(0, 5)
+        }
       }
       const currentHistory = scopeKey ? value.classroomHistory[scopeKey] ?? [] : value.history
       const history = passed || shouldRemediate ? [{

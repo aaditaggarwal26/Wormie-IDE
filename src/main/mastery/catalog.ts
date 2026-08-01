@@ -101,15 +101,25 @@ for (const item of canonicalConcepts) {
   for (const term of [item.id, item.name, ...item.aliases]) aliasIndex.set(normalizeConceptTerm(term), item)
 }
 
+// ponytail: process-lifetime registry, keyed by both id and normalized term. A custom id is a one-way
+// hash, so the display name only survives while the process lives; persist definitions into MasteryState
+// once the repository schema can carry them. Read paths must stay defensive either way.
+const customConcepts = new Map<string, ConceptDefinition>()
+
 export function resolveConcept(term: string): ConceptDefinition | null {
-  const exact = canonicalById.get(term.trim().toLowerCase())
-  return exact ?? aliasIndex.get(normalizeConceptTerm(term)) ?? null
+  const exact = term.trim().toLowerCase()
+  const normalized = normalizeConceptTerm(term)
+  return canonicalById.get(exact) ?? aliasIndex.get(normalized) ?? customConcepts.get(exact) ?? customConcepts.get(normalized) ?? null
 }
 
 export function registerCustomConcept(term: string): ConceptDefinition {
   const normalized = normalizeConceptTerm(term) || 'unnamed concept'
   const id = `custom.${createHash('sha256').update(normalized).digest('hex').slice(0, 12)}`
-  return concept(id, term.trim().slice(0, 100) || 'Custom concept', 'A locally registered concept not yet present in the bundled taxonomy.', 'custom', 'intermediate', [], [normalized])
+  const known = customConcepts.get(id)
+  if (known) return known
+  const definition = concept(id, term.trim().slice(0, 100) || 'Custom concept', 'A locally registered concept not yet present in the bundled taxonomy.', 'custom', 'intermediate', [], [normalized])
+  customConcepts.set(id, definition).set(normalized, definition)
+  return definition
 }
 
 export function resolveOrRegisterConcept(term: string): ConceptDefinition {

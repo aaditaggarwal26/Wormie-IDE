@@ -15,6 +15,7 @@ export type CodexGenerateOptions = {
   deltaPrompt?: string
   imagePaths?: string[]
   onUsage?: (usage: ModelUsage) => void
+  onDelta?: (text: string) => void
 }
 
 export type CodexModelOption = {
@@ -86,6 +87,27 @@ type RateLimitsResponse = {
 const require = createRequire(import.meta.url)
 const requestTimeoutMs = 30_000
 const loginTimeoutMs = 5 * 60_000
+const accountStatusTtlMs = 5 * 60_000
+
+export class AccountStatusCache {
+  private entry: { status: CodexAccountStatus; expiresAt: number } | null = null
+
+  constructor(private readonly ttlMs: number) {}
+
+  get(now = Date.now()): CodexAccountStatus | null {
+    if (!this.entry || now >= this.entry.expiresAt) return null
+    return this.entry.status
+  }
+
+  set(status: CodexAccountStatus, now = Date.now()): void {
+    if (!status.available || !status.connected) return
+    this.entry = { status, expiresAt: now + this.ttlMs }
+  }
+
+  clear(): void {
+    this.entry = null
+  }
+}
 
 export const restrictedThreadConfig = {
   web_search: 'disabled',
@@ -180,6 +202,7 @@ export class CodexAppServer {
   private readonly listeners = new Map<string, Set<NotificationListener>>()
   private readonly runtimeExitListeners = new Set<(error: Error) => void>()
   private stderrTail: string[] = []
+  private readonly accountCache = new AccountStatusCache(accountStatusTtlMs)
 
   constructor(private readonly codexHome: string) {}
 
@@ -187,19 +210,19 @@ export class CodexAppServer {
     try {
       await this.ensureStarted()
       const response = await this.request<AccountReadResponse>('account/read', { refreshToken: false })
-      if (!response.account) {
-        return { available: true, connected: false, email: null, planType: null, authMode: null }
-      }
-      if (response.account.type === 'chatgpt') {
-        return {
-          available: true,
-          connected: true,
-          email: response.account.email,
-          planType: response.account.planType,
-          authMode: 'chatgpt'
-        }
-      }
-      return { available: true, connected: true, email: null, planType: null, authMode: 'apiKey' }
+      const status: CodexAccountStatus = !response.account
+        ? { available: true, connected: false, email: null, planType: null, authMode: null }
+        : response.account.type === 'chatgpt'
+          ? {
+              available: true,
+              connected: true,
+              email: response.account.email,
+              planType: response.account.planType,
+              authMode: 'chatgpt'
+            }
+          : { available: true, connected: true, email: null, planType: null, authMode: 'apiKey' }
+      this.accountCache.set(status)
+      return status
     } catch (error) {
       return {
         available: false,
@@ -213,6 +236,7 @@ export class CodexAppServer {
   }
 
   async connectChatGpt(openExternal: (url: string) => Promise<void>): Promise<CodexAccountStatus> {
+    this.accountCache.clear()
     await this.ensureStarted()
     const existing = await this.getAccountStatus()
     if (existing.connected && existing.authMode === 'chatgpt') return existing
@@ -270,7 +294,7 @@ export class CodexAppServer {
     options?: CodexGenerateOptions
   ): Promise<T> {
     await this.ensureStarted()
-    const account = await this.getAccountStatus()
+    const account = this.accountCache.get() ?? await this.getAccountStatus()
     if (!account.connected || account.authMode !== 'chatgpt') {
       throw new Error('Connect a ChatGPT Codex account in Settings before starting the tutor.')
     }
@@ -317,11 +341,10 @@ export class CodexAppServer {
     options?: CodexGenerateOptions
   ): Promise<T> {
     const session = options?.session
-    const imagePaths = options?.imagePaths
     const reusedThreadId = session?.codexThreadId ?? null
     if (session && reusedThreadId && options?.deltaPrompt) {
       try {
-        return await this.runTurnOnThread(reusedThreadId, options.deltaPrompt, schema, signal, onProtocolEvent, imagePaths, options.onUsage)
+        return await this.runTurnOnThread(reusedThreadId, options.deltaPrompt, schema, signal, onProtocolEvent, options)
       } catch (error) {
         if (signal.aborted) throw error
         // The thread may have been lost to a runtime restart; retry once on
@@ -333,7 +356,7 @@ export class CodexAppServer {
     const threadId = await this.startThread(model)
     if (session) session.codexThreadId = threadId
     try {
-      return await this.runTurnOnThread(threadId, prompt, schema, signal, onProtocolEvent, imagePaths, options?.onUsage)
+      return await this.runTurnOnThread(threadId, prompt, schema, signal, onProtocolEvent, options)
     } finally {
       if (!session) void this.request('thread/unsubscribe', { threadId }).catch(() => undefined)
     }
@@ -364,10 +387,11 @@ export class CodexAppServer {
     schema: ZodType<T>,
     signal: AbortSignal,
     onProtocolEvent?: (method: string, detail: string) => void,
-    imagePaths?: string[],
-    onUsage?: (usage: ModelUsage) => void
+    options?: CodexGenerateOptions
   ): Promise<T> {
-    const capture = new CodexTurnCapture(threadId, onProtocolEvent)
+    const imagePaths = options?.imagePaths
+    const onUsage = options?.onUsage
+    const capture = new CodexTurnCapture(threadId, onProtocolEvent, options?.onDelta)
     const methods = ['item/started', 'item/completed', 'item/agentMessage/delta', 'thread/tokenUsage/updated', 'turn/completed']
     const unsubscribers = methods.map((method) => this.subscribeNotification(method, (params) => capture.accept(method, params)))
     let turn: TurnStartResponse | null = null
@@ -425,6 +449,7 @@ export class CodexAppServer {
     const child = this.process
     this.process = null
     this.startPromise = null
+    this.accountCache.clear()
     this.rejectPending(new Error('The Codex runtime stopped.'))
     if (!child || child.exitCode !== null) return Promise.resolve()
 
@@ -623,6 +648,7 @@ export class CodexAppServer {
     if (this.process !== child) return
     this.process = null
     this.startPromise = null
+    this.accountCache.clear()
     const cleaned = cleanProtocolError(error)
     this.rejectPending(cleaned)
     for (const reject of this.runtimeExitListeners) reject(cleaned)

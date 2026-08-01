@@ -25,7 +25,9 @@ import { AgentActivity } from '@/components/AgentActivity'
 import {
   initialAgentActivityState,
   isRenderableAgentActivity,
+  isRenderableStreamDelta,
   reduceAgentActivity,
+  reduceStreamDelta,
   type AgentActivityViewState
 } from '@/components/agentActivityModel'
 import type {
@@ -106,6 +108,8 @@ export function TutorPane(): React.JSX.Element {
   const activeRunId = useRef<string | null>(null)
   const scrollRef = useRef<HTMLDivElement | null>(null)
   const attachmentInputRef = useRef<HTMLInputElement | null>(null)
+  const streamOperation = useRef<string | null>(null)
+  const gateFetchProposalId = useRef<string | null>(null)
   const workspace = useWorkbench((state) => state.workspace)
   const documents = useWorkbench((state) => state.documents)
   const activePath = useWorkbench((state) => state.activePath)
@@ -119,6 +123,7 @@ export function TutorPane(): React.JSX.Element {
   const discardProposalReview = useWorkbench((state) => state.discardProposalReview)
   const completeProposalReview = useWorkbench((state) => state.completeProposalReview)
   const replaceDocumentFromDisk = useWorkbench((state) => state.replaceDocumentFromDisk)
+  const bumpKnowledgeVersion = useWorkbench((state) => state.bumpKnowledgeVersion)
   const dirtyDocuments = useMemo(
     () => documents.filter((document) => document.content !== document.savedContent),
     [documents]
@@ -139,6 +144,15 @@ export function TutorPane(): React.JSX.Element {
     if (!isRenderableAgentActivity(event) || event.runId !== activeRunId.current) return
     setActivityState((current) => reduceAgentActivity(current ?? initialAgentActivityState(event.runId), event))
     if (event.state === 'failed' || event.state === 'stopped') setActivityOpen(true)
+  }), [])
+
+  useEffect(() => window.desktop.onAgentStreamDelta((delta) => {
+    if (!isRenderableStreamDelta(delta) || delta.runId !== activeRunId.current) return
+    setActivityState((current) => (current ? reduceStreamDelta(current, delta) : current))
+    if (streamOperation.current !== delta.operation) {
+      streamOperation.current = delta.operation
+      setActivityOpen(true)
+    }
   }), [])
 
   const reportError = (cause: unknown) => {
@@ -235,6 +249,7 @@ export function TutorPane(): React.JSX.Element {
       setQuizResult(result)
       setQuizAttempts((attempts) => attempts + 1)
       notifyMasteryUpdated()
+      bumpKnowledgeVersion()
     },
     onError: reportError
   })
@@ -287,6 +302,34 @@ export function TutorPane(): React.JSX.Element {
     else node.scrollTop = 0
   }, [session?.id, guidance?.id, proposal?.id, error, learningMutation.isPending])
   const proposalUnlocked = !proposal?.understanding?.significance.quizRequired || proposal.understanding.gate?.unlocked === true
+  const quizPhase = activityState?.phases.find((event) => event.phase === 'quiz')
+  const gatePreparing = Boolean(
+    proposal?.understanding?.significance.quizRequired && !proposal.understanding.gate && quizPhase?.state === 'active'
+  )
+
+  useEffect(() => {
+    const pending = proposal
+    if (!pending?.understanding?.significance.quizRequired || pending.understanding.gate || pending.understanding.generationError) return
+    if (quizPhase?.state === 'failed') {
+      const detail = quizPhase.detail
+      if (detail && !pending.understanding.generationError) {
+        setProposal((current) => current?.id === pending.id && current.understanding
+          ? { ...current, understanding: { ...current.understanding, generationError: detail } }
+          : current)
+      }
+      return
+    }
+    if (quizPhase?.state !== 'completed' || gateFetchProposalId.current === pending.id) return
+    gateFetchProposalId.current = pending.id
+    void window.desktop.prepareProposalQuiz(pending.id)
+      .then((prepared) => setProposal((current) => current?.id === pending.id ? { ...current, understanding: prepared } : current))
+      .catch((cause) => setProposal((current) => current?.id === pending.id && current.understanding
+        ? { ...current, understanding: { ...current.understanding, generationError: errorMessage(cause) } }
+        : current))
+      .finally(() => {
+        if (gateFetchProposalId.current === pending.id) gateFetchProposalId.current = null
+      })
+  }, [proposal, quizPhase?.state, quizPhase?.detail])
   const reviewProgress = proposalReview ? proposalReviewProgress(proposalReview.files) : null
   const reviewHasDirtyConflict = proposalReview?.files.some((file) => {
     const document = documents.find((candidate) => candidate.path === file.absolutePath)
@@ -298,6 +341,7 @@ export function TutorPane(): React.JSX.Element {
     if (!workspace || !intent || dirtyDocuments.length > 0 || busy) return
     const runId = crypto.randomUUID()
     activeRunId.current = runId
+    streamOperation.current = null
     setActivityState(initialAgentActivityState(runId))
     setActivityOpen(true)
     setRequest('')
@@ -365,7 +409,7 @@ export function TutorPane(): React.JSX.Element {
   }
 
   const reset = () => {
-    if (busy) window.desktop.cancelAgent()
+    if (busy) window.desktop.cancelAgent(activeRunId.current ?? undefined)
     if (proposal) void window.desktop.rejectProposal(proposal.id).catch((cause) => addOutput(`Could not record proposal rejection: ${errorMessage(cause)}`))
     discardProposalReview()
     setSession(null)
@@ -380,6 +424,8 @@ export function TutorPane(): React.JSX.Element {
     setPendingMode('agent')
     setActivityState(null)
     activeRunId.current = null
+    streamOperation.current = null
+    gateFetchProposalId.current = null
     setActivityOpen(false)
   }
 
@@ -430,7 +476,7 @@ export function TutorPane(): React.JSX.Element {
         {!historyLoading && history.length === 0 && !session && !guidance && !pendingRequest && (
           <div className="agent-empty">
             <h3>Ask Wormie Agent for help</h3>
-            <p>Wormie explains concepts, checks your understanding, then proposes changes for you to review. Drop screenshots onto this panel to attach them.</p>
+            <p className="gate-copy">Code generation stays locked until you understand the change you are asking for. Wormie explains concepts, checks your understanding, then proposes changes for you to review. Drop screenshots onto this panel to attach them.</p>
           </div>
         )}
 
@@ -586,6 +632,7 @@ export function TutorPane(): React.JSX.Element {
             {reviewHasDirtyConflict && <p className="agent-warning proposal-warning"><AlertTriangle size={11} /> This proposal conflicts with unsaved edits. Discard it, save your work, then generate a fresh proposal.</p>}
             {proposal.understanding && <UnderstandingQuiz
               preparation={proposal.understanding}
+              preparing={gatePreparing}
               onGateChange={(gate) => setProposal((current) => current?.understanding ? { ...current, understanding: { ...current.understanding, gate, generationError: undefined } } : current)}
               onOpenSource={(relativePath, line) => {
                 if (!workspace) return
@@ -712,7 +759,7 @@ export function TutorPane(): React.JSX.Element {
                 <button
                   aria-label="Stop the AI request"
                   className="composer-submit composer-stop"
-                  onClick={() => window.desktop.cancelAgent()}
+                  onClick={() => window.desktop.cancelAgent(activeRunId.current ?? undefined)}
                   title="Stop"
                   type="button"
                 >
@@ -737,9 +784,11 @@ export function TutorPane(): React.JSX.Element {
 
       <div className="unlock-bar" data-unlocked={Boolean(guidance || quizResult?.passed)}>
         {busy ? <Square size={12} /> : guidance ? <ShieldCheck size={14} /> : quizResult?.passed ? <UnlockKeyhole size={14} /> : <LockKeyhole size={14} />}
-        <button onClick={() => busy && window.desktop.cancelAgent()} type="button">
-          {busy ? 'Stop' : guidance ? `${guidance.mode === 'plan' ? 'Plan' : 'Ask'} · read only` : quizResult?.passed ? 'Unlocked' : 'Locked'}
-        </button>
+        {busy ? (
+          <button onClick={() => window.desktop.cancelAgent(activeRunId.current ?? undefined)} type="button">Stop</button>
+        ) : (
+          <span>{guidance ? `${guidance.mode === 'plan' ? 'Plan' : 'Ask'} · read only` : quizResult?.passed ? 'Unlocked' : 'Locked'}</span>
+        )}
       </div>
     </aside>
   )
